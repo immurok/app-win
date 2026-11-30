@@ -140,6 +140,9 @@ public sealed class CommandHandlers
 
         if (!NeedsHostGate(key)) return null;
 
+        // 先认人再要门：别的用户的请求不该让设备亮灯等触摸（等来的还是当前用户的手指）。
+        if (DenyIfNotOwner(caller, key, out string notOwner)) return notOwner;
+
         if (!_ble.IsConnected) return IpcProtocol.ErrNotConnected;
         _log.LogInformation("{Key}：要求设备指纹确认", key);
         var outcome = await _ble.AuthenticateDetailedAsync().ConfigureAwait(false);
@@ -168,6 +171,9 @@ public sealed class CommandHandlers
 
         try
         {
+            if (await ForeignUserResponseAsync(parts, caller, ct).ConfigureAwait(false) is { } foreign)
+                return foreign;
+
             return verb switch
             {
                 IpcProtocol.Status => HandleStatus(),
@@ -255,17 +261,12 @@ public sealed class CommandHandlers
 
     /// <summary>
     /// owner 校验（设计稿 §3.5）。返回 true 表示要拒绝，<paramref name="response"/> 为拒绝应答。
-    /// 没有 owner 记录时告警放行——升级过渡，配对或 PASS:SET 一次就补上，不锁死单用户机器。
+    /// owner = 当前用户（控制台上登录的那位，见 <see cref="OwnerStore"/>）；控制台上还没人登录时一律拒绝。
     /// 调用方身份取不到时按「不是 owner」拒绝：身份只能用来拒绝，不能用来放行。
     /// </summary>
     private bool DenyIfNotOwner(CallerIdentity? caller, string what, out string response)
     {
         response = IpcProtocol.DenyNotOwner;
-        if (!_owner.IsSet)
-        {
-            _log.LogWarning("{What}：尚无 owner 记录，放行（配对或设置密码后会补上）", what);
-            return false;
-        }
         if (caller is null)
         {
             _log.LogWarning("{What}：取不到调用方身份，拒绝", what);
@@ -276,15 +277,35 @@ public sealed class CommandHandlers
         return true;
     }
 
-    /// <summary>把调用方记为 owner（配对成功 / PASS:SET）。</summary>
-    private void RecordOwner(CallerIdentity? caller, string what)
+    private static readonly System.Security.Principal.SecurityIdentifier LocalSystemSid =
+        new(System.Security.Principal.WellKnownSidType.LocalSystemSid, null);
+
+    /// <summary>
+    /// 别的用户（不是当前用户）发来的请求该回什么；null = 照常处理。
+    ///
+    /// 每个用户的绑定、设备、登录密码是分开的。切换用户后留在后台的客户端、runas 起的进程
+    /// 问到的不该是当前用户的状态：状态类查询按「你自己还什么都没有」回答，其余一律
+    /// <c>DENY:NOT_OWNER</c>（轮到他坐到电脑前时，他就是当前用户，一切照常）。
+    /// 与用户无关的全机状态（加固健康、功能开关、SSH agent / WSL 开没开）照常回答。
+    /// </summary>
+    private async Task<string?> ForeignUserResponseAsync(string[] parts, CallerIdentity? caller, CancellationToken ct)
     {
-        if (caller is null)
+        if (caller is null || caller.Sid.Equals(LocalSystemSid)) return null;
+        if (_owner.IsOwner(caller.Sid) == true) return null;
+
+        string key = CommandKey(parts);
+        switch (key)
         {
-            _log.LogWarning("{What}：取不到调用方身份，无法记录 owner", what);
-            return;
+            case "STATUS": return $"{IpcProtocol.Status}:0:";
+            case "PAIR:STATUS": return $"{IpcProtocol.Ok}:UNPAIRED";
+            case "PASS:STATUS": return $"{IpcProtocol.Ok}:NOTSET";
+            case "SECURITY:STATUS" or "FEATURE:GET" or "SSHAGENT:STATUS" or "WSL:STATUS": return null;
+            case "INJECT:POLL":
+                // 长轮询照样挂满再回空：立刻回的话后台客户端会空转，而信号是当前用户的，不能给他。
+                await Task.Delay(TimeSpan.FromSeconds(25), ct).ConfigureAwait(false);
+                return IpcProtocol.Ok;
         }
-        _owner.Save(caller.Sid, caller.Account);
+        return ReadOnlyCommands.Contains(key) ? IpcProtocol.ErrNotConnected : IpcProtocol.DenyNotOwner;
     }
 
     /// <summary>
@@ -408,7 +429,17 @@ public sealed class CommandHandlers
         switch (parts[1])
         {
             case IpcProtocol.PairStatus:
-                return _security.IsPaired ? $"{IpcProtocol.Ok}:PAIRED" : $"{IpcProtocol.Ok}:UNPAIRED";
+            {
+                if (!_security.IsPaired) return $"{IpcProtocol.Ok}:UNPAIRED";
+                // 本地有钥匙之外，再带上连接后挑战响应校验的结论（刚连上时最多等它 1.5 s）。
+                // 后缀是追加的：老客户端只认 PAIRED / UNPAIRED，照旧当已配对。
+                return await _ble.GetKeyCheckAsync(waitMs: 1500) switch
+                {
+                    BleManager.KeyCheck.Mismatch => $"{IpcProtocol.Ok}:PAIRED:{IpcProtocol.PairKeyMismatch}",
+                    BleManager.KeyCheck.DeviceUnpaired => $"{IpcProtocol.Ok}:PAIRED:{IpcProtocol.PairKeyMissing}",
+                    _ => $"{IpcProtocol.Ok}:PAIRED",
+                };
+            }
 
             case IpcProtocol.PairStart:
             {
@@ -416,18 +447,12 @@ public sealed class CommandHandlers
                 if (DenyIfNotOwner(caller, "PAIR:START", out string deny)) return deny;
                 if (!_ble.IsConnected) return IpcProtocol.ErrNotConnected;
                 PairFailureReason reason = await _ble.StartPairingAsync(ct: ct);
-                if (reason == PairFailureReason.None)
-                {
-                    RecordOwner(caller, "PAIR:START");
-                    return $"{IpcProtocol.Ok}:PAIRED";
-                }
-                return PairFailureFrame(reason);
+                return reason == PairFailureReason.None ? $"{IpcProtocol.Ok}:PAIRED" : PairFailureFrame(reason);
             }
             case IpcProtocol.PairReset:
             {
                 if (DenyIfNotOwner(caller, "PAIR:RESET", out string deny)) return deny;
                 _ble.ResetPairing();
-                _owner.Clear();
                 return $"{IpcProtocol.Ok}:RESET";
             }
 
@@ -487,15 +512,7 @@ public sealed class CommandHandlers
         try
         {
             PairFailureReason reason = await _ble.StartPairingAsync(fpGateFirst, ct: ct);
-            if (reason == PairFailureReason.None)
-            {
-                RecordOwner(caller, "PAIR:START");
-                terminal = $"{IpcProtocol.Ok}:PAIRED";
-            }
-            else
-            {
-                terminal = PairFailureFrame(reason);
-            }
+            terminal = reason == PairFailureReason.None ? $"{IpcProtocol.Ok}:PAIRED" : PairFailureFrame(reason);
         }
         catch (Exception ex)
         {
@@ -515,6 +532,8 @@ public sealed class CommandHandlers
     /// <summary>
     /// 流式指纹录入：一路把设备的 0x11 进度事件推给客户端，最后一帧为终态。
     /// 帧格式：<c>PROGRESS:&lt;Event&gt;:&lt;current&gt;:&lt;total&gt;</c>；终态 <c>OK:COMPLETE</c> / <c>ERROR:*</c>。
+    /// 设备要求先过指纹门时，最先推一帧 <c>PROGRESS:Verify:0:0</c>（服务端合成，设备此时不发帧），
+    /// 客户端据此显示「先用已登记的手指验证」，而不是直接摆出采集引导。
     /// </summary>
     public async Task HandleEnrollStreamAsync(string request, Func<string, Task> writeFrame, CancellationToken ct)
     {
@@ -541,7 +560,8 @@ public sealed class CommandHandlers
             }
             else if (ev == FpEnrollEvent.Failed)
             {
-                channel.Writer.TryWrite(IpcProtocol.ErrEnrollFailed);
+                channel.Writer.TryWrite(cur == FpEnrollFailReason.Duplicate
+                    ? IpcProtocol.ErrEnrollDuplicate : IpcProtocol.ErrEnrollFailed);
                 channel.Writer.TryComplete();
             }
         }
@@ -549,7 +569,7 @@ public sealed class CommandHandlers
         _ble.EnrollProgress += OnProgress;
         try
         {
-            bool started = await _ble.StartEnrollmentAsync(slot);
+            (bool started, bool waitFp) = await _ble.StartEnrollmentGatedAsync(slot);
             if (!started)
             {
                 await writeFrame(IpcProtocol.ErrEnrollFailed);
@@ -557,11 +577,23 @@ public sealed class CommandHandlers
             }
 
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(90000);
+            if (waitFp)
+            {
+                // 门期间设备不发任何帧：固件 25s 后自己放弃（FP_GATE_TIMEOUT_MS），这里等 30s 没见到
+                // 第一帧就按超时收场，不让窗口在「请验证」上挂满 90s。第一帧到了再换成整段录入的 90s。
+                await writeFrame("PROGRESS:Verify:0:0");
+                timeoutCts.CancelAfter(30000);
+            }
+            else timeoutCts.CancelAfter(90000);
             try
             {
+                bool first = true;
                 await foreach (string msg in channel.Reader.ReadAllAsync(timeoutCts.Token))
+                {
+                    if (first && waitFp) timeoutCts.CancelAfter(90000);
+                    first = false;
                     await writeFrame(msg);
+                }
             }
             catch (OperationCanceledException)
             {
@@ -923,8 +955,7 @@ public sealed class CommandHandlers
                     _log.LogWarning("PASS:SET 未带用户名且取不到调用方账户，拒绝");
                     return IpcProtocol.ErrInvalidFormat;
                 }
-                _creds.Save(user, pass);
-                RecordOwner(caller, "PASS:SET");
+                if (!_creds.Save(user, pass)) return IpcProtocol.Error;
                 _log.LogInformation("登录密码已保存");
                 return IpcProtocol.Ok;
             }

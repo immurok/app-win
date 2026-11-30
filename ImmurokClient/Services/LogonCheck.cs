@@ -1,0 +1,75 @@
+using System;
+using System.Runtime.InteropServices;
+
+namespace ImmurokClient.Services;
+
+/// <summary>
+/// 保存登录密码之前，先问一次 LSA：「这个账户名 + 密码」锁屏解锁时会不会被接受。
+///
+/// 以前 PASS:SET 只存不验，输错密码也显示「已保存」，要到锁屏触摸才发现解不开。
+/// 微软账户尤其容易中招（2026-11 实测）：本机验证密码只比对本地缓存，不联网——
+/// 在网页上改过密码、或装机时用验证码登录从没输过密码的机器，正确的账户密码也会被拒，
+/// 直到在锁屏用密码联网登录过一次。换成 <c>MicrosoftAccount\邮箱</c> 的写法结果一样。
+///
+/// 只有明确的「用户名或密码不正确」（1326）才算拒绝；其它失败（账户限制、锁定、
+/// 找不到登录服务器等）不下结论，照旧保存，免得把本来能用的环境挡在外面。
+/// Entra ID 账户不验：本机没有条件实测 LogonUser 对云账户的行为。
+/// </summary>
+public static class LogonCheck
+{
+    public enum Result { Accepted, Rejected, Inconclusive }
+
+    private const int Logon32LogonUnlock = 7;       // 与 Credential Provider 提交的登录类型一致
+    private const int Logon32ProviderDefault = 0;
+    private const int ErrorLogonFailure = 1326;
+    private const string EntraDomain = "AzureAD";
+
+    /// <param name="logonName"><see cref="LogonName.Current"/> 的返回值：裸用户名或 <c>域\用户名</c>。</param>
+    public static Result Verify(string logonName, string password)
+    {
+        int i = logonName.IndexOf('\\');
+        // 裸用户名：CP 会套上计算机名，这里用同样的域，保证验的就是解锁时提交的那一组。
+        string domain = i < 0 ? Environment.MachineName : logonName[..i];
+        string user = i < 0 ? logonName : logonName[(i + 1)..];
+        if (string.Equals(domain, EntraDomain, StringComparison.OrdinalIgnoreCase)) return Result.Inconclusive;
+
+        try
+        {
+            if (LogonUserW(user, domain, password, Logon32LogonUnlock, Logon32ProviderDefault, out IntPtr token))
+            {
+                CloseHandle(token);
+                return Result.Accepted;
+            }
+            return Marshal.GetLastWin32Error() == ErrorLogonFailure ? Result.Rejected : Result.Inconclusive;
+        }
+        catch (Exception) { return Result.Inconclusive; }
+    }
+
+    /// <summary>当前用户是不是关联了微软账户的本机账户（决定拒绝时给哪一段提示）。</summary>
+    public static bool IsMicrosoftAccount()
+    {
+        IntPtr buf = IntPtr.Zero;
+        try
+        {
+            if (NetUserGetInfo(null, Environment.UserName, 24, out buf) != 0 || buf == IntPtr.Zero) return false;
+            return Marshal.ReadInt32(buf) != 0;   // USER_INFO_24.usri24_internet_identity
+        }
+        catch (Exception) { return false; }
+        finally { if (buf != IntPtr.Zero) NetApiBufferFree(buf); }
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LogonUserW(string user, string domain, string password,
+        int logonType, int logonProvider, out IntPtr token);
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+    private static extern int NetUserGetInfo(string? server, string user, int level, out IntPtr buf);
+
+    [DllImport("netapi32.dll")]
+    private static extern int NetApiBufferFree(IntPtr buf);
+}

@@ -615,6 +615,9 @@ public partial class SetupWizardWindow : FluentWindow
     /// <summary>与设备页的「绑定这台电脑」是同一个引导框、同一套结果文案。</summary>
     private async void OnLinkClick(object sender, RoutedEventArgs e) => await RunBusyAsync(async () =>
     {
+        // 能走到这个按钮而本机又有绑定，说明当前设备不认它（见 Linked）：覆盖前先确认。
+        if (_paired && !PairDialog.ConfirmRelink(this)) return;
+
         PairOutcome outcome = await PairDialog.RunAsync(this);
         if (PairDialog.Succeeded(outcome))
         {
@@ -627,18 +630,20 @@ public partial class SetupWizardWindow : FluentWindow
         SetMessage(false, PairDialog.Describe(outcome));
     });
 
-    private async void OnSetPasswordClick(object sender, RoutedEventArgs e) => await RunBusyAsync(() =>
+    private async void OnSetPasswordClick(object sender, RoutedEventArgs e) => await RunBusyAsync(async () =>
     {
         var (ok, pwd) = PasswordDialog.Show(this, T("wizard.password.set"));
-        if (!ok || string.IsNullOrEmpty(pwd)) return Task.CompletedTask;
+        if (!ok || string.IsNullOrEmpty(pwd)) return;
+
+        // 密码在输入框里已经向 Windows 校验过了（PasswordDialog），这里只管存。
+        string name = LogonName.Current();
 
         // 写凭据要在设备上触摸确认：统一的指纹等待窗（30s 倒计时 + 取消），取消 / 超时返回 null。
         string? r = FpAuthDialog.Run(this, T("msg.fpauth.pass_set"),
-            () => AppServices.Pipe.PassSetAsync(LogonName.Current(), pwd));
+            () => AppServices.Pipe.PassSetAsync(name, pwd));
         if (r == IpcProtocol.Ok) _passConfigured = true;
         else if (r == IpcProtocol.DenyNoFingerprint) SetMessage(false, T("msg.setup.need_fp"));
         else SetMessage(false, T("msg.setup.save_fail", r ?? T("msg.setup.pass_cancelled")));
-        return Task.CompletedTask;
     });
 
     private async void OnEnrollClick(object sender, RoutedEventArgs e) => await RunBusyAsync(async () =>
@@ -670,10 +675,13 @@ public partial class SetupWizardWindow : FluentWindow
             if (after?.StartsWith(IpcProtocol.Ok) == true && ap.Length >= 2 && int.TryParse(ap[1], out int nb)) _fpBitmap = nb;
             return;
         }
+        if (terminal.Contains("DUPLICATE"))
+            MessageDialog.Inform(this, T("msg.enroll.failed"), T("msg.enroll.failed_duplicate"), MessageKind.Warning);
         SetMessage(false, terminal switch
         {
             var x when x.Contains("TIMEOUT") => T("msg.fp.enroll_timeout"),
             var x when x.Contains("NOT_CONNECTED") => T("common.dev_disconnected"),
+            var x when x.Contains("DUPLICATE") => T("msg.enroll.failed_duplicate"),
             "CANCELLED" => T("msg.enroll.cancelled"),
             _ => T("msg.fp.enroll_fail", terminal),
         });

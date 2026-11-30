@@ -82,6 +82,7 @@ builder.Services.AddSerilog(Log.Logger, dispose: true);
 
 // 核心单例。
 builder.Services.AddSingleton<ImmurokSecurity>();
+builder.Services.AddSingleton<UserProfiles>();
 builder.Services.AddSingleton<PairingStore>();
 builder.Services.AddSingleton<CredentialStore>();
 builder.Services.AddSingleton<OwnerStore>();

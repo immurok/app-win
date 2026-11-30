@@ -68,7 +68,10 @@ public static class IpcProtocol
     public const string PassClear  = "CLEAR";  // -> OK
 
     // PAIR 子命令
-    public const string PairStatus = "STATUS";
+    public const string PairStatus = "STATUS"; // -> OK:UNPAIRED | OK:PAIRED | OK:PAIRED:MISMATCH | OK:PAIRED:NOKEY
+    // PAIR:STATUS 的可选后缀：连接后挑战响应校验的结论。不能含 "UNPAIRED" 字样（客户端按子串判未配对）。
+    public const string PairKeyMismatch = "MISMATCH"; // 设备活跃槽的密钥与本机的不一致
+    public const string PairKeyMissing  = "NOKEY";    // 设备活跃槽没有密钥
     public const string PairStart  = "START";
     public const string PairReset  = "RESET";
 
@@ -106,6 +109,7 @@ public static class IpcProtocol
     public const string ErrNotConnected    = "ERROR:NOT_CONNECTED";
     public const string ErrInvalidSlot     = "ERROR:INVALID_SLOT";
     public const string ErrEnrollFailed    = "ERROR:ENROLL_FAILED";
+    public const string ErrEnrollDuplicate = "ERROR:ENROLL_DUPLICATE"; // 这根手指已录在别的槽位（固件 1.8.9+）
     public const string ErrDeleteFailed    = "ERROR:DELETE_FAILED";
     public const string ErrOtaNotAvailable = "ERROR:OTA_NOT_AVAILABLE";
     public const string ErrHmacMismatch    = "ERROR:HMAC_MISMATCH";

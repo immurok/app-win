@@ -34,6 +34,13 @@ public partial class DevicePage : Page
     /// </summary>
     private bool _bindingValid;
 
+    /// <summary>
+    /// 服务连上设备后做的挑战响应校验没过（PAIR:STATUS 的 MISMATCH 后缀）：设备活跃槽里有
+    /// 密钥，但不是本机这把。槽位占用情况看不出这一点——槽是占着的，只是占它的不是本机
+    /// （设备切到了另一台电脑的主机位，而本机系统蓝牙里留着那个地址的旧绑定，照样连得上）。
+    /// </summary>
+    private bool _keyMismatch;
+
     // 配对提示要分两种：设备一个槽都没占 → 只按物理键；已被另一台占了一个槽 → 固件先挂
     // 指纹门再挂按键门（hidkbd.c 的 slot2_enroll 分支）。两条路径给 app 的响应都是
     // WAIT_BUTTON，分不出来，只能靠槽位状态判断，所以在这里记下来。
@@ -117,11 +124,15 @@ public partial class DevicePage : Page
         _connected = connected;
         _slotsKnown = false;
         _deviceBound = false;
-        // 先按本地绑定乐观判定；设备在线时 RefreshDualHostAsync 会拿槽位状态复核，可能推翻。
-        _bindingValid = paired;
+        // 服务的挑战响应校验已经判了「对不上」的，直接按失效处理（只在连着时有意义）。
+        bool keyMissing = connected && paired && pair!.Contains(":" + IpcProtocol.PairKeyMissing);
+        _keyMismatch = connected && paired && pair!.Contains(":" + IpcProtocol.PairKeyMismatch);
+        // 其余先按本地绑定乐观判定；设备在线时 RefreshDualHostAsync 会拿槽位状态复核，可能推翻。
+        _bindingValid = paired && !_keyMismatch && !keyMissing;
 
         // 未配对时先给合并文案兜底，拿到槽位状态后换成对应那一种。
-        PairHint.Text = connected ? T("device.pair.hint") : T("device.pair.need_connect");
+        PairHint.Text = _keyMismatch ? T("device.pair.key_mismatch")
+            : connected ? T("device.pair.hint") : T("device.pair.need_connect");
         ApplyPairCard();
 
         // 双主机
@@ -188,8 +199,8 @@ public partial class DevicePage : Page
 
         bool slot1 = (bitmap & 0b01) != 0;
         bool slot2 = (bitmap & 0b10) != 0;
-        Slot1State.Text = SlotLabel(slot1, active == 1);
-        Slot2State.Text = SlotLabel(slot2, active == 2);
+        Slot1State.Text = SlotLabel(slot1, active == 1, _keyMismatch);
+        Slot2State.Text = SlotLabel(slot2, active == 2, _keyMismatch);
 
         _slotsKnown = true;
         _deviceBound = slot1 || slot2;
@@ -210,6 +221,13 @@ public partial class DevicePage : Page
             pairHere: canPair && (active == 1 || slot2));
         ConfigureSlotButton(Slot2ActionBtn, 2, slot2, active == 2, _bindingValid,
             pairHere: canPair && (active == 2 || slot1));
+        // 密钥对不上时分不清哪个槽是本机的：按「活跃槽=本机」给的解绑按钮会指错对象
+        //（把本机真正的槽标成「另一台」让人去解绑），所以已占用槽的按钮一律不给。
+        if (_keyMismatch)
+        {
+            if (slot1) Slot1ActionBtn.Visibility = Visibility.Collapsed;
+            if (slot2) Slot2ActionBtn.Visibility = Visibility.Collapsed;
+        }
         UpdateSlotReveal();
 
         // 按设备上的实际占用情况说清楚这次配对要做什么：
@@ -224,9 +242,12 @@ public partial class DevicePage : Page
                 _ => T("device.pair.hint.fresh"),
             };
             // 本地绑定作废时，先解释「为什么明明配过却要重配」，再讲怎么配。
-            PairHint.Text = _paired
-                ? T(active == 0 ? "device.pair.stale_reset" : "device.pair.stale", active) + "\n" + how
-                : how;
+            // 密钥对不上时槽是占着的，「槽是空的」那套解释不适用；也不接「怎么配」——
+            // 多半只是设备切到了另一台电脑的主机位，切回来就好，不该引导去解绑别人。
+            PairHint.Text = _keyMismatch ? T("device.pair.key_mismatch")
+                : _paired
+                    ? T(active == 0 ? "device.pair.stale_reset" : "device.pair.stale", active) + "\n" + how
+                    : how;
         }
         ApplyPairCard();
 
@@ -308,9 +329,11 @@ public partial class DevicePage : Page
     /// 槽位状态文案。空槽也分两种：本机正落在这个槽上（设备就是拿它认我们，只是还没登记）
     /// 要说清楚，否则「空」旁边冒出个「在此配对」会让人不知道配的是谁。
     /// </summary>
-    private static string SlotLabel(bool occupied, bool active)
+    private static string SlotLabel(bool occupied, bool active, bool keyMismatch)
     {
         if (!occupied) return active ? T("msg.slot.empty_self") : T("msg.slot.empty");
+        // 密钥对不上：活跃槽不是本机的，另一个占用槽是不是本机的也无从得知，都不贴「本机 / 另一台」。
+        if (keyMismatch) return active ? T("msg.slot.occupied_active_foreign") : T("msg.slot.occupied");
         return active ? T("msg.slot.self_active") : T("msg.slot.other");
     }
 
@@ -389,6 +412,9 @@ public partial class DevicePage : Page
             MessageDialog.Inform(Window.GetWindow(this), T("device.pair"), T("msg.pair.need_connect_body"));
             return;
         }
+
+        // 本机还留着一份当前设备不认的绑定：说清楚重新绑定会覆盖它，确认后再走。
+        if (_paired && !PairDialog.ConfirmRelink(Window.GetWindow(this))) return;
 
         // 槽位状态在 RefreshDualHostAsync 里已经读过，这里只用来决定引导窗画几步。
         // （Service 会自己再查一次来决定起始阶段，两边判据一致；不一致时以服务端为准，

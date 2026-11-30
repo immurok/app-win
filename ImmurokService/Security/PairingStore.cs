@@ -27,75 +27,87 @@ public sealed class PairingStore
         WindowsIdentity.GetCurrent().User?.IsWellKnown(WellKnownSidType.LocalSystemSid) == true;
 
     private readonly ILogger<PairingStore> _log;
-    private readonly string _dir;
-    private readonly string _keyPath;
-    private readonly string _verifiedPath;
+    private readonly UserProfiles _profiles;
     private readonly object _lock = new();
     private bool _warnedUnreadable;
     private bool _warnedNotSystem;
 
-    public PairingStore(ILogger<PairingStore> log)
+    public PairingStore(ILogger<PairingStore> log, UserProfiles profiles)
     {
         _log = log;
-        _dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "immurok");
-        Directory.CreateDirectory(_dir);
-        _keyPath = Path.Combine(_dir, "pairing.dat");
-        _verifiedPath = Path.Combine(_dir, "verified.dat");
+        _profiles = profiles;
     }
+
+    // 文件在当前用户的目录下（UserProfiles）：每个 Windows 用户各有一份绑定。
+    // 没有当前用户时路径为 null，读 = 未绑定，写 = 记错误。
+    private string? KeyPath => _profiles.ActiveDir is { } d ? Path.Combine(d, "pairing.dat") : null;
+    private string? VerifiedPath => _profiles.ActiveDir is { } d ? Path.Combine(d, "verified.dat") : null;
 
     public Scope KeyScope { get; private set; } = Scope.None;
 
     public void SaveSharedKey(byte[] key)
     {
-        ProtectToFile(_keyPath, key);
-        KeyScope = Scope.User;
+        if (ProtectToFile(KeyPath, key)) KeyScope = Scope.User;
     }
 
     public byte[]? LoadSharedKey()
     {
-        var (data, scope) = UnprotectFromFile(_keyPath);
+        var (data, scope) = UnprotectFromFile(KeyPath);
         KeyScope = scope;
         return data;
     }
 
     public void ClearSharedKey()
     {
-        TryDelete(_keyPath);
-        TryDelete(_keyPath + ".machine");   // 迁移留下的 LocalMachine 副本同机可解，清配对时一并删
-        TryDelete(_verifiedPath);
-        TryDelete(_verifiedPath + ".machine");
+        if (KeyPath is { } key)
+        {
+            TryDelete(key);
+            TryDelete(key + ".machine");   // 迁移留下的 LocalMachine 副本同机可解，清配对时一并删
+        }
+        if (VerifiedPath is { } verified)
+        {
+            TryDelete(verified);
+            TryDelete(verified + ".machine");
+        }
         KeyScope = Scope.None;
         _log.LogInformation("配对数据已清除");
     }
 
     public void SaveVerifiedDevice(string uuid)
-        => ProtectToFile(_verifiedPath, System.Text.Encoding.UTF8.GetBytes(uuid));
+        => ProtectToFile(VerifiedPath, System.Text.Encoding.UTF8.GetBytes(uuid));
 
     public bool IsVerifiedDevice(string uuid)
     {
-        byte[]? data = UnprotectFromFile(_verifiedPath).Data;
+        byte[]? data = UnprotectFromFile(VerifiedPath).Data;
         if (data is null) return false;
         return System.Text.Encoding.UTF8.GetString(data) == uuid;
     }
 
-    private void ProtectToFile(string path, byte[] plaintext)
+    private bool ProtectToFile(string? path, byte[] plaintext)
     {
+        if (path is null)
+        {
+            _log.LogError("没有当前用户（控制台上没人登录），绑定数据无处可存");
+            return false;
+        }
         lock (_lock)
         {
             try
             {
                 File.WriteAllBytes(path, WithMagic(ProtectedData.Protect(plaintext, Entropy, DataProtectionScope.CurrentUser)));
+                return true;
             }
             catch (Exception ex)
             {
                 _log.LogError(ex, "DPAPI 写入失败: {Path}", path);
+                return false;
             }
         }
     }
 
-    private (byte[]? Data, Scope Scope) UnprotectFromFile(string path)
+    private (byte[]? Data, Scope Scope) UnprotectFromFile(string? path)
     {
+        if (path is null) return (null, Scope.None);
         lock (_lock)
         {
             try

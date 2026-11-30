@@ -203,16 +203,11 @@ public sealed class CliServer : IAsyncDisposable
     }
 
     /// <summary>
-    /// owner 校验：非 owner 返回 <c>DENY:NOT_OWNER</c>，放行返回 null。
-    /// 无 owner 记录时告警放行（升级过渡，配对或设置密码后会补上）；身份取不到按非 owner 拒绝。
+    /// owner 校验：不是当前用户（<see cref="OwnerStore"/>）返回 <c>DENY:NOT_OWNER</c>，放行返回 null。
+    /// 身份取不到、或控制台上还没人登录，一律拒绝。
     /// </summary>
     private string? DenyIfNotOwner(CallerIdentity? caller, string what)
     {
-        if (!_owner.IsSet)
-        {
-            _log.LogWarning("imk {What}：尚无 owner 记录，放行（配对或设置密码后会补上）", what);
-            return null;
-        }
         if (caller is not null && _owner.IsOwner(caller.Sid) == true) return null;
         _log.LogWarning("imk {What} 被拒：调用方不是 owner（{Caller}）", what, caller?.ToString() ?? "unknown");
         return "DENY:NOT_OWNER";

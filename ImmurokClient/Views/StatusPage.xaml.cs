@@ -35,6 +35,9 @@ public partial class StatusPage : Page
 
         string? pair = await AppServices.Pipe.PairStatusAsync();
         bool paired = pair?.Contains("PAIRED") == true && pair.Contains("UNPAIRED") != true;
+        // 服务连上设备后的挑战响应校验没过：本地有绑定，但设备当前主机位的密钥不是本机的。
+        bool keyBad = paired && connected
+            && (pair!.Contains(":" + IpcProtocol.PairKeyMismatch) || pair.Contains(":" + IpcProtocol.PairKeyMissing));
 
         string? pass = await AppServices.Pipe.PassStatusAsync();
         bool passConfigured = pass?.Contains("CONFIGURED") == true;
@@ -43,7 +46,7 @@ public partial class StatusPage : Page
 
         AddItem(T("msg.status.service"), serviceUp);
         AddItem(T("msg.status.connected"), connected);
-        AddItem(T("msg.status.paired"), paired);
+        AddItem(T("msg.status.paired"), paired && !keyBad, keyBad ? T("device.pair.key_mismatch") : null);
         AddItem(T("msg.status.pass"), passConfigured);
         AddItem(T("msg.status.cp"), cpInstalled, cpInstalled ? null : T("msg.status.cp_hint"));
 

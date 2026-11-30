@@ -47,7 +47,24 @@ public sealed class SshAgentServer : IAsyncDisposable
         _log = log;
         _ble = ble;
         _owner = owner;
+        _owner.Changed += OnOwnerChanged;
         status.RegisterPipe(PipeName, () => Contended);
+    }
+
+    /// <summary>
+    /// 当前用户换了人：身份缓存是上一个用户设备上的，清掉；正在等连接的那个管道实例带的还是
+    /// 上一个用户的 ACL（ACL 在建实例时定死），自己连一下把它消耗掉，accept 循环随即按新用户重建。
+    /// </summary>
+    private void OnOwnerChanged()
+    {
+        _identities = new();
+        if (_acceptLoop is null) return;
+        try
+        {
+            using var poke = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+            poke.Connect(500);
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "换用户后刷新 SSH agent 管道实例失败（下一条连接后自愈）"); }
     }
 
     public void Start()

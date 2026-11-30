@@ -32,6 +32,9 @@ public sealed class Worker : BackgroundService
     private readonly FpInjectionSignal _injectionSignal;
     private readonly OwnerStore _owner;
     private readonly DataDirSecurity _dataDir;
+    private readonly UserProfiles _profiles;
+    /// <summary>旧版全机数据还没找到归属（当时控制台上没人）：之后每拍再试，直到有人登录。</summary>
+    private bool _legacyPending;
 
     // 预授权：指纹先到、CP 还没就绪时置位，短时间内 CP 一上线即可解锁。
     private DateTime _preAuthUntil = DateTime.MinValue;
@@ -58,9 +61,11 @@ public sealed class Worker : BackgroundService
         FpInjectionSignal injectionSignal,
         OwnerStore owner,
         DataDirSecurity dataDir,
+        UserProfiles profiles,
         ImmurokService.Wsl.WslBridgeServer wsl)
     {
         _wsl = wsl;
+        _profiles = profiles;
         _log = log;
         _ble = ble;
         _pipe = pipe;
@@ -83,7 +88,10 @@ public sealed class Worker : BackgroundService
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         _log.LogInformation("ImmurokService 启动");
-        MigrateOwnerFromCredential();
+        // 先认出控制台上是谁、把旧版全机数据归到人名下，再让 BLE 和管道开工——
+        // 它们一上来就要按当前用户选设备、读绑定。
+        _profiles.Refresh(force: true);
+        MigrateLegacyData();
         _dataDir.Apply();   // 数据目录 ACL 对账（安装包也设，谁先到都行）
 
         _ble.SignedFingerprintMatched += OnSignedFingerprintMatched;
@@ -114,6 +122,9 @@ public sealed class Worker : BackgroundService
             while (!stoppingToken.IsCancellationRequested)
             {
                 await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                // 控制台上换了人就换档（UserProfiles 会通知 BLE 重新选设备）。
+                _profiles.Refresh();
+                if (_legacyPending) MigrateLegacyData();
                 bool locked = _session.IsLocked();
 
                 if (locked && DateTime.UtcNow < _preAuthUntil)
@@ -208,30 +219,53 @@ public sealed class Worker : BackgroundService
     }
 
     /// <summary>
-    /// 升级过渡：旧安装没有 owner 文件，但凭据里存着 PASS:SET 时的用户名（客户端传的是
-    /// Environment.UserName，本机账户）。把它解析成 SID 记为 owner，免得升级后要重设一次密码
-    /// 才能过 owner 校验。解析不出、或解析出的不是普通账户 SID（例如老 bug 存下的 "SYSTEM"）
-    /// 就留空，走「无 owner 告警放行」。
+    /// 升级过渡：旧版全机只有一份绑定（根目录的 pairing.dat）和一条登录密码（immurok/login）。
+    /// 把它们归到一个用户名下，按这个顺序认人：旧 owner 文件 → 旧密码条目里存的用户名 →
+    /// 此刻控制台上的用户。都认不出（开机后还没人登录）就留着，之后每拍再试。
     /// </summary>
-    private void MigrateOwnerFromCredential()
+    private void MigrateLegacyData()
     {
         try
         {
-            if (_owner.IsSet) return;
-            if (!_creds.TryRead(out string username, out _) || string.IsNullOrEmpty(username)) return;
-            var sid = (SecurityIdentifier)new NTAccount(username).Translate(typeof(SecurityIdentifier));
-            if (!sid.IsAccountSid())
+            if (!_profiles.HasLegacyFiles && !_creds.HasLegacy)
             {
-                _log.LogWarning("凭据里的用户名不是普通账户，不迁移为 owner");
+                _legacyPending = false;
                 return;
             }
-            string account = ((NTAccount)sid.Translate(typeof(NTAccount))).Value;
-            _owner.Save(sid, account);
-            _log.LogInformation("owner 已从既有凭据迁移");
+
+            SecurityIdentifier? sid = _profiles.ReadLegacyOwner() ?? SidFromLegacyCredential() ?? _profiles.ActiveSid;
+            if (sid is null || !sid.IsAccountSid())
+            {
+                if (!_legacyPending) _log.LogInformation("旧版全机数据暂时认不出归属，等有人登录后再迁移");
+                _legacyPending = true;
+                return;
+            }
+
+            _profiles.AdoptLegacyFiles(sid);
+            _creds.MigrateLegacy(sid);
+            _legacyPending = false;
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "从既有凭据解析 owner 失败，保持无 owner");
+            _log.LogWarning(ex, "迁移旧版全机数据失败");
+        }
+    }
+
+    /// <summary>旧密码条目里存的用户名 → SID；解析不出或不是普通账户（老 bug 存过 "SYSTEM"）返回 null。</summary>
+    private SecurityIdentifier? SidFromLegacyCredential()
+    {
+        try
+        {
+            string? username = _creds.LegacyUserName();
+            if (string.IsNullOrEmpty(username)) return null;
+            // Entra 账户存的是 AzureAD\upn，NTAccount 认；裸用户名按本机账户解析。
+            var sid = (SecurityIdentifier)new NTAccount(username).Translate(typeof(SecurityIdentifier));
+            return sid.IsAccountSid() ? sid : null;
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug(ex, "旧密码条目里的用户名解析不出 SID");
+            return null;
         }
     }
 
@@ -249,21 +283,14 @@ public sealed class Worker : BackgroundService
             _log.LogWarning("未配置登录密码，无法解锁");
             return;
         }
-        // owner 校验（设计稿 §3.5）：目标会话的属主必须是设备主人，否则 owner 的凭据会被
-        // 拿去解同机另一个账号的会话（多半会被 LogonUI 拒，但那是下游兜底，不是设计）。
-        // 没有 owner 记录时告警放行（升级过渡，配对或设置密码后会补上）。
-        if (_owner.Sid is { } ownerSid)
+        // 会话属主校验（设计稿 §3.5）：刚读到的是「当前用户」的密码，而当前用户是轮询来的，
+        // 可能落后控制台一两秒。这里现查一次，对不上就不推——否则会拿上一个用户的密码
+        // 去解刚切过来的另一个用户的会话。
+        var target = _session.GetActiveConsoleUserSid();
+        if (_owner.Sid is not { } ownerSid || target is null || !ownerSid.Equals(target))
         {
-            var target = _session.GetActiveConsoleUserSid();
-            if (target is null || !ownerSid.Equals(target))
-            {
-                _log.LogWarning("活动会话的属主不是 owner，不推送凭据");
-                return;
-            }
-        }
-        else
-        {
-            _log.LogWarning("尚无 owner 记录，跳过会话属主校验（配对或设置密码后会补上）");
+            _log.LogWarning("活动会话的属主不是当前用户，不推送凭据");
+            return;
         }
 
         // 若凭据里没存用户名，回退到活动会话用户，再退到 owner 账户。

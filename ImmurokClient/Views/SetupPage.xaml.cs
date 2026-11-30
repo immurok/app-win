@@ -115,10 +115,12 @@ public partial class SetupPage : Page
         var (ok, pwd) = PasswordDialog.Show(Window.GetWindow(this), T("setup.pass.set"));
         if (!ok || string.IsNullOrEmpty(pwd)) return;
 
+        // 密码在输入框里已经向 Windows 校验过了（PasswordDialog），这里只管存。
+        string name = LogonName.Current();
         // 写凭据要在设备上触摸确认：用统一的指纹等待窗（30s 倒计时 + 取消），取消 / 超时返回 null。
         string? r = FpAuthDialog.Run(Window.GetWindow(this),
             T("msg.fpauth.pass_set"),
-            () => AppServices.Pipe.PassSetAsync(LogonName.Current(), pwd));
+            () => AppServices.Pipe.PassSetAsync(name, pwd));
         PassHint.Text = r == "OK" ? T("msg.setup.saved")
             : r == IpcProtocol.DenyNoFingerprint ? T("msg.setup.need_fp")
             : T("msg.setup.save_fail", r ?? T("msg.setup.pass_cancelled"));

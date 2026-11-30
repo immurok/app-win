@@ -146,12 +146,17 @@ public partial class FingerprintPage : Page
         try
         {
             string title = slot == SwitchSlot ? T("fp.switch") : T("msg.fp.slot", slot);
-            string terminal = EnrollDialog.Show(Window.GetWindow(this), slot, T("enroll.title") + " · " + title);
+            string terminal = EnrollDialog.Show(Window.GetWindow(this), slot, T("enroll.title") + " · " + title,
+                expectVerify: _enrolledCount > 0);
+            if (terminal.Contains("DUPLICATE"))
+                MessageDialog.Inform(Window.GetWindow(this), T("msg.enroll.failed"),
+                    T("msg.enroll.failed_duplicate"), MessageKind.Warning);
             StatusText.Text = terminal switch
             {
                 var s when s.Contains("COMPLETE") => T("msg.fp.enroll_ok", slot),
                 var s when s.Contains("TIMEOUT") => T("msg.fp.enroll_timeout"),
                 var s when s.Contains("NOT_CONNECTED") => T("common.dev_disconnected"),
+                var s when s.Contains("DUPLICATE") => T("msg.enroll.failed_duplicate"),
                 "CANCELLED" => T("msg.enroll.cancelled"),
                 _ => T("msg.fp.enroll_fail", terminal),
             };

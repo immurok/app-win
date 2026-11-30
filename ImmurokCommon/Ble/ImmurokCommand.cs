@@ -71,6 +71,16 @@ public enum FpEnrollEvent : byte
     Failed     = 0xFF, // 含 0xFD / 0xFE
 }
 
+/// <summary>
+/// 录入失败原因：固件 1.8.9+ 在 <c>[0x11][0xFF]</c> 失败帧的 current 字节里带，旧固件恒为 0。
+/// 与 firmware/APP/include/fingerprint.h 的 FP_ENROLL_FAIL_* 保持一致。
+/// </summary>
+public static class FpEnrollFailReason
+{
+    public const int Generic   = 0;
+    public const int Duplicate = 1; // 这根手指已录在别的槽位
+}
+
 /// <summary>RSP 特征上的异步通知首字节。</summary>
 public static class NotifyOpcode
 {

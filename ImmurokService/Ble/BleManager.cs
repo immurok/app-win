@@ -25,6 +25,7 @@ public sealed class BleManager : IAsyncDisposable
 {
     private readonly ILogger<BleManager> _log;
     private readonly ImmurokSecurity _security;
+    private readonly UserProfiles _profiles;
 
     private DeviceWatcher? _watcher;
     private BluetoothLEDevice? _device;
@@ -194,10 +195,25 @@ public sealed class BleManager : IAsyncDisposable
     /// <summary>连接状态变化。</summary>
     public event Action<bool>? ConnectionChanged;
 
-    public BleManager(ILogger<BleManager> log, ImmurokSecurity security)
+    public BleManager(ILogger<BleManager> log, ImmurokSecurity security, UserProfiles profiles)
     {
         _log = log;
         _security = security;
+        _profiles = profiles;
+        _profiles.ActiveChanged += OnActiveUserChanged;
+    }
+
+    /// <summary>
+    /// 当前用户换了人：正连着的设备是上一个用户的，绑定密钥也换成了新用户的那一把。
+    /// 丢掉这条会话，回到最快的节奏去找新用户自己的设备（他认领过的优先）。
+    /// </summary>
+    private void OnActiveUserChanged()
+    {
+        _log.LogInformation("当前用户已切换，重新选择设备");
+        _lastKnownDeviceId = _profiles.ActiveDeviceId;
+        _gateBudget.Reset(); // 上一个用户触摸换来的免门额度不能留给下一个用户
+        if (_connected) HandleDisconnect();
+        else KickReconnect();
     }
 
     // ============ 发现 / 连接（枚举已配对设备）============
@@ -433,8 +449,10 @@ public sealed class BleManager : IAsyncDisposable
             DeviceInformationCollection infos = await Bounded(DeviceInformation.FindAllAsync(
                 selector, new[] { AepIsConnected }));
 
-            // 上次连上的那台优先探测：稳态下一次就命中，不必把耳机鼠标挨个做服务发现。
-            var ordered = infos.OrderByDescending(i => i.Id == _lastKnownDeviceId).ToList();
+            // 当前用户认领的那台最优先，其次是上次连上的：稳态下一次就命中，不必把耳机鼠标挨个做服务发现。
+            string? claimed = _profiles.ActiveDeviceId;
+            var ordered = infos.OrderByDescending(i => i.Id == claimed)
+                .ThenByDescending(i => i.Id == _lastKnownDeviceId).ToList();
 
             int probed = 0;
             foreach (DeviceInformation info in ordered)
@@ -553,6 +571,8 @@ public sealed class BleManager : IAsyncDisposable
         try
         {
             if (_connected) return;
+            // 别的用户认领的设备不碰；控制台上还没人登录时谁的也不连（见 UserProfiles）。
+            if (!_profiles.MayConnect(deviceId)) return;
 
             // 识别阶段（下面两个调用）可被新配对的设备打断；优先连接自己不可打断。
             CancellationToken idCt = default;
@@ -672,6 +692,7 @@ public sealed class BleManager : IAsyncDisposable
 
             _log.LogInformation("已连接 immurok: {Name}", DeviceName);
             ConnectionChanged?.Invoke(true);
+            StartKeyCheck();
         }
         catch (OperationCanceledException) when (probeCts is { IsCancellationRequested: true })
         {
@@ -805,6 +826,7 @@ public sealed class BleManager : IAsyncDisposable
         bool was = _connected;
         _connected = false;
         _connectedDeviceId = null;
+        _keyCheck = KeyCheck.Unknown; // 下次连上的可能是另一个槽，结论不跨会话
 
         if (_rspChar is not null) { try { _rspChar.ValueChanged -= OnRspValueChanged; } catch { } _rspChar = null; }
         _cmdChar = null;
@@ -1084,7 +1106,127 @@ public sealed class BleManager : IAsyncDisposable
         else
         {
             _log.LogWarning("签名指纹匹配验签失败，忽略");
+            // 连接时那次校验没得出结论（超时 / 当时未配对）的话，这里补一次，
+            // 让界面能说出「钥匙对不上」而不是只表现为触摸没反应。
+            if (_keyCheck is KeyCheck.Unknown or KeyCheck.Verified) StartKeyCheck();
         }
+    }
+
+    // ============ 连接后的共享密钥校验（CHALLENGE 0x38）============
+
+    /// <summary>本机 shared_key 与设备当前活跃槽的密钥是否一致。</summary>
+    public enum KeyCheck
+    {
+        /// <summary>还没有结论：未连接、本机未配对、校验进行中、设备无应答或固件不认这条命令。</summary>
+        Unknown,
+        /// <summary>设备用同一把密钥答对了挑战。</summary>
+        Verified,
+        /// <summary>
+        /// 设备答了，但用的不是本机这把密钥。典型成因：设备切到了另一台主机的槽位，而本机
+        /// 系统蓝牙里留着那个槽位地址的旧绑定，照样连得上（2026-11-30 实机：显示已连接已配对，
+        /// 触摸解锁全部「HMAC 不匹配」）；或设备被重置后由别的主机重新配过。
+        /// </summary>
+        Mismatch,
+        /// <summary>设备说活跃槽没有密钥（<c>[0x38][0xFF]</c>）。</summary>
+        DeviceUnpaired,
+    }
+
+    private volatile KeyCheck _keyCheck = KeyCheck.Unknown;
+    private readonly object _keyCheckLock = new();
+    private Task _keyCheckTask = Task.CompletedTask;
+
+    /// <summary>
+    /// 校验结论。仅供界面提示与日志（同 SECURITY:STATUS，不是放行依据）——真正的把关仍是
+    /// 每条 0x21 通知各自的 HMAC。
+    /// </summary>
+    public KeyCheck KeyCheckState => _keyCheck;
+
+    /// <summary>取校验结论；校验正在进行时最多等 <paramref name="waitMs"/>，免得刚连上就查到 Unknown。</summary>
+    public async Task<KeyCheck> GetKeyCheckAsync(int waitMs)
+    {
+        Task t;
+        lock (_keyCheckLock) t = _keyCheckTask;
+        if (!t.IsCompleted && waitMs > 0)
+            await Task.WhenAny(t, Task.Delay(waitMs)).ConfigureAwait(false);
+        return _keyCheck;
+    }
+
+    /// <summary>后台发起一次校验；已有一次在跑就不重复。</summary>
+    private void StartKeyCheck()
+    {
+        lock (_keyCheckLock)
+        {
+            if (!_keyCheckTask.IsCompleted) return;
+            _keyCheckTask = Task.Run(VerifyPairingKeyAsync);
+        }
+    }
+
+    private async Task VerifyPairingKeyAsync()
+    {
+        try
+        {
+            DateTime session = _sessionStartUtc;
+            bool Stale() => !_connected || _sessionStartUtc != session;
+
+            if (!_security.IsPaired) { _keyCheck = KeyCheck.Unknown; return; }
+
+            // 整轮重试用同一个 nonce：上一发超时后迟到的回包会被配给下一发（SendCommandAsync
+            // 按到达顺序配对），换 nonce 的话那条迟到的正确答案会被判成「密钥不一致」。
+            byte[] nonce = _security.GenerateChallenge();
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(2000).ConfigureAwait(false);
+                if (Stale()) return;
+
+                byte[]? r = await SendCommandAsync(ImmurokCommand.Challenge, nonce, timeoutMs: 4000).ConfigureAwait(false);
+                if (Stale()) return;
+                if (r is null) continue; // 超时：刚连上时命令密集，过会儿再试
+
+                // 回包 [0x38][hmac:8B]；活跃槽无密钥时 [0x38][0xFF]。
+                if (r.Length == 9 && r[0] == (byte)ImmurokCommand.Challenge)
+                {
+                    if (_security.VerifyChallengeResponse(nonce, r.AsSpan(1, 8)))
+                    {
+                        _keyCheck = KeyCheck.Verified;
+                        _log.LogInformation("共享密钥校验通过");
+                        // 设备证明了它持有当前用户的密钥：记在他名下（旧版迁移过来的绑定、
+                        // 或设备在系统蓝牙里重新配对后换了 id，都靠这里补上认领）。
+                        if (_connectedDeviceId is { } verifiedId) _profiles.ActiveDeviceId = verifiedId;
+                        return;
+                    }
+                    _keyCheck = KeyCheck.Mismatch;
+                    await LogKeyCheckFailureAsync("设备活跃槽的密钥与本机保存的不一致").ConfigureAwait(false);
+                    return;
+                }
+                if (r.Length == 2 && r[0] == (byte)ImmurokCommand.Challenge && r[1] == 0xFF)
+                {
+                    _keyCheck = KeyCheck.DeviceUnpaired;
+                    await LogKeyCheckFailureAsync("设备活跃槽没有配对密钥").ConfigureAwait(false);
+                    return;
+                }
+
+                // 其它回包：固件不认这条命令，或回包错位。不下结论，也不再重试。
+                _log.LogDebug("共享密钥校验无结论，回包 [{Hex}]", Convert.ToHexString(r));
+                return;
+            }
+            _log.LogDebug("共享密钥校验无结论：设备未应答");
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "共享密钥校验异常");
+        }
+    }
+
+    private async Task LogKeyCheckFailureAsync(string what)
+    {
+        var slots = await GetHostSlotStatusAsync().ConfigureAwait(false);
+        string where = slots is { Supported: true } s
+            ? $"活跃槽 {s.Active}，占用位图 0x{s.Bitmap:X2}"
+            : "槽位状态未知";
+        _log.LogWarning(
+            "共享密钥校验失败：{What}（{Where}）。指纹解锁 / 注入在此状态下不会生效：" +
+            "设备可能切到了另一台主机的槽位（触摸切换指纹切回），否则需要重新配对",
+            what, where);
     }
 
     private void HandleEnrollProgress(byte[] data)
@@ -1115,6 +1257,9 @@ public sealed class BleManager : IAsyncDisposable
                 tcs.TrySetResult(new byte[] { (byte)ImmurokStatus.Ok });
             }
         }
+
+        // 失败帧的 current 字节是原因码（FpEnrollFailReason），只有 0xFF 帧带；0xFD / 0xFE 一律按通用失败。
+        if (ev == FpEnrollEvent.Failed && status != 0xFF) current = FpEnrollFailReason.Generic;
 
         _log.LogDebug("录入进度: {Event} {Cur}/{Total}", ev, current, total);
         EnrollProgress?.Invoke(ev, current, total);
@@ -1312,12 +1457,19 @@ public sealed class BleManager : IAsyncDisposable
         return slots;
     }
 
-    public async Task<bool> StartEnrollmentAsync(byte slotId)
+    public async Task<bool> StartEnrollmentAsync(byte slotId) => (await StartEnrollmentGatedAsync(slotId)).Started;
+
+    /// <summary>
+    /// 发 ENROLL_START。WaitFingerprint = 设备回了 WAIT_FP：已有认证指纹，要先用旧手指过门，
+    /// 门过了设备才开始推 0x11 进度帧（门期间不会有任何帧）。
+    /// </summary>
+    public async Task<(bool Started, bool WaitFingerprint)> StartEnrollmentGatedAsync(byte slotId)
     {
         byte[]? r = await SendCommandAsync(ImmurokCommand.EnrollStart, new[] { slotId });
-        if (r is not { Length: >= 1 }) return false;
+        if (r is not { Length: >= 1 }) return (false, false);
         byte s = r[0];
-        return s == (byte)ImmurokStatus.Ok || s == (byte)ImmurokStatus.WaitFingerprint;
+        if (s == (byte)ImmurokStatus.WaitFingerprint) return (true, true);
+        return (s == (byte)ImmurokStatus.Ok, false);
     }
 
     public async Task<bool> CancelEnrollmentAsync()
@@ -1423,7 +1575,14 @@ public sealed class BleManager : IAsyncDisposable
         }
 
         bool ok = _security.CompletePairing(devicePubKey);
-        return ok ? PairFailureReason.None : PairFail("KEY_DERIVE_FAILED");
+        if (!ok) return PairFail("KEY_DERIVE_FAILED");
+        // 这台设备从此记在当前用户名下，别的用户当前时服务不去连它。
+        if (_connectedDeviceId is { } pairedId) _profiles.ActiveDeviceId = pairedId;
+
+        // 钥匙换了：旧结论作废，用新钥匙再校验一次。
+        _keyCheck = KeyCheck.Unknown;
+        StartKeyCheck();
+        return PairFailureReason.None;
     }
 
     /// <summary>
@@ -1439,7 +1598,12 @@ public sealed class BleManager : IAsyncDisposable
         return PairFailureReason.Generic;
     }
 
-    public void ResetPairing() => _security.ClearPairing();
+    public void ResetPairing()
+    {
+        _security.ClearPairing();
+        _profiles.ActiveDeviceId = null;
+        _keyCheck = KeyCheck.Unknown;
+    }
 
     // ============ 设备信息（GET_STATUS 0x01）============
 

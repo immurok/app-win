@@ -1,20 +1,28 @@
 using System.Windows;
 using System.Windows.Controls;
 using ImmurokClient.Localization;
+using ImmurokClient.Services;
 using Wpf.Ui.Controls;
 using WpfButton = Wpf.Ui.Controls.Button;
 
 namespace ImmurokClient.Views;
 
 /// <summary>
-/// 代码构建的登录密码输入对话框：两个掩码字段（输入 + 确认），一致且非空才允许确定。
-/// 纯代码，随应用主题渲染（与 FormDialog 同一套外观）。
+/// 代码构建的登录密码输入对话框：一个掩码字段，回车 / 确定时当场问 Windows 这个密码能不能用于解锁
+/// （<see cref="LogonCheck"/>），不认就留在框里报错、全选等重输。纯代码，随应用主题渲染（与 FormDialog 同一套外观）。
+///
+/// 以前是「输入 + 确认」两个字段：那是只存不验时防手误用的。现在 Windows 自己会告诉我们对不对，
+/// 再让人输两遍就是多余的。
 /// </summary>
 internal static class PasswordDialog
 {
-    /// <summary>返回 (是否确定, 密码)。取消或校验失败返回 (false, "")。</summary>
+    /// <summary>
+    /// 返回 (是否确定, 密码)。取消返回 (false, "")。返回 true 时密码已通过校验
+    /// （或校验下不了结论——账户锁定、Entra 账户等，见 <see cref="LogonCheck"/>，照旧放行）。
+    /// </summary>
     public static (bool ok, string password) Show(Window? owner, string title)
     {
+        string logonName = LogonName.Current();
         var win = new FluentWindow
         {
             Title = title,
@@ -49,14 +57,9 @@ internal static class PasswordDialog
         var pb1 = new Wpf.Ui.Controls.PasswordBox();
         panel.Children.Add(pb1);
 
-        var confirmLabel = Helpers.Ui.Text(Loc.Instance.T("dialog.pass.confirm"), "FieldLabel");
-        confirmLabel.Margin = new Thickness(0, 16, 0, 4);
-        panel.Children.Add(confirmLabel);
-        var pb2 = new Wpf.Ui.Controls.PasswordBox();
-        panel.Children.Add(pb2);
-
         var errText = Helpers.Ui.Text("", "CaptionCritical");
         errText.Margin = new Thickness(0, 8, 0, 0);
+        errText.TextWrapping = TextWrapping.Wrap;
         errText.Visibility = Visibility.Collapsed;
         panel.Children.Add(errText);
 
@@ -87,22 +90,44 @@ internal static class PasswordDialog
 
         bool ok = false;
         string result = "";
-        okBtn.Click += (_, _) =>
+        bool closed = false;
+        win.Closed += (_, _) => closed = true;
+        okBtn.Click += async (_, _) =>
         {
             string p1 = pb1.Password;
-            string p2 = pb2.Password;
             if (string.IsNullOrEmpty(p1))
             {
                 errText.Text = Loc.Instance.T("dialog.pass.empty");
                 errText.Visibility = Visibility.Visible;
                 return;
             }
-            if (p1 != p2)
+
+            // 校验可能要一两秒（域账户会去问域控）：期间锁住输入，免得连按回车重复提交。
+            okBtn.IsEnabled = pb1.IsEnabled = false;
+            errText.Visibility = Visibility.Collapsed;
+            LogonCheck.Result check = await System.Threading.Tasks.Task.Run(() => LogonCheck.Verify(logonName, p1));
+            if (closed) return; // 校验途中点了取消
+
+            if (check == LogonCheck.Result.Rejected)
             {
-                errText.Text = Loc.Instance.T("dialog.pass.mismatch");
-                errText.Visibility = Visibility.Visible;
+                // 本机账户一句话就够，写在框里；微软账户要讲清「密码没错也可能被拒」和三步解法，
+                // 挤在 400 宽的输入框里读不下去，单独弹窗。
+                if (LogonCheck.IsMicrosoftAccount())
+                {
+                    ShowMicrosoftAccountHelp(win, title);
+                }
+                else
+                {
+                    errText.Text = Loc.Instance.T("msg.setup.pass_rejected");
+                    errText.Visibility = Visibility.Visible;
+                }
+                okBtn.IsEnabled = pb1.IsEnabled = true;
+                // 清空重输：密码是掩码的，错了也看不出错在哪，留着没有用。
+                pb1.Clear();
+                pb1.Focus();
                 return;
             }
+
             ok = true;
             result = p1;
             win.Close();
@@ -115,4 +140,7 @@ internal static class PasswordDialog
 
         return (ok, result);
     }
+
+    private static void ShowMicrosoftAccountHelp(Window owner, string title)
+        => MessageDialog.Inform(owner, title, Loc.Instance.T("msg.setup.pass_rejected_msa"), MessageKind.Warning);
 }

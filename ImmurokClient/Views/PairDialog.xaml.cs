@@ -113,6 +113,7 @@ public partial class PairDialog : FluentWindow
         var x when x.Contains("NOSERVICE") => T("msg.pair.noservice"),
         var x when x.Contains("NOT_CONNECTED") => T("msg.pair.notconnected"),
         var x when x.Contains("NEEDSRESET") => T("msg.pair.needsreset"),
+        var x when x.Contains("NOT_OWNER") => T("msg.pair.not_active_user"),
         var x when x.Contains("LINKPARAMS") => T("msg.pair.linkparams"),
         var x when x.Contains("WAITBUTTON")
             => T(outcome.FingerprintDone ? "msg.pair.waitbutton" : "msg.pair.waitbutton_fp"),
@@ -122,6 +123,14 @@ public partial class PairDialog : FluentWindow
     };
 
     public static bool Succeeded(PairOutcome outcome) => outcome.Terminal.Contains("PAIRED");
+
+    /// <summary>
+    /// 本机存着一份绑定、但当前连接的设备不认它（换了设备、设备被恢复出厂、或设备切到了另一台
+    /// 电脑的主机位）时，重新绑定前先问一句：绑定成功会用新设备的密钥覆盖本机保存的那一份。
+    /// 这里不提前清除——绑定没走完（取消 / 超时 / 设备拒绝）时旧的那份原样留着。
+    /// </summary>
+    public static bool ConfirmRelink(Window? owner)
+        => MessageDialog.Confirm(owner, T("device.pair"), T("msg.pair.relink_confirm"), MessageKind.Danger);
 
     /// <summary>
     /// 不带槽位缓存的入口（设置向导用）：先查 SLOT:STATUS 决定画几步，再弹框跑完绑定。

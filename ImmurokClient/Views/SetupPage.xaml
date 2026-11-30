@@ -72,7 +72,7 @@
                             <TextBlock x:Name="UserText" Text="" Style="{StaticResource Caption}" FontWeight="SemiBold" Margin="4,0,0,0"
                                        Foreground="{DynamicResource TextFillColorPrimaryBrush}" VerticalAlignment="Center" />
                         </StackPanel>
-                        <TextBlock x:Name="PassHint" Text="" Margin="0,6,0,0" Style="{StaticResource StatusLine}" FontSize="12" />
+                        <TextBlock x:Name="PassHint" Text="" Margin="0,6,0,0" TextWrapping="Wrap" Style="{StaticResource StatusLine}" FontSize="12" />
                     </StackPanel>
                 </c:SettingCard>
 

@@ -7,17 +7,41 @@ namespace ImmurokService.Security;
 /// <summary>
 /// 登录密码（可选带用户名）存于 Windows Credential Manager（Generic Credential）。
 /// 对应 macOS 的 Keychain <c>com.immurok.password</c>。解锁时由 Service 读取后经 CP 管道下发。
+///
+/// 每个 Windows 用户一条（目标名带 SID），读写的都是当前用户（<see cref="UserProfiles"/>）那一条：
+/// 以前全机只有一条 <c>immurok/login</c>，同机第二个用户看到的是第一个用户的「已配置」。
 /// </summary>
 public sealed class CredentialStore
 {
-    private const string TargetName = "immurok/login";
+    /// <summary>旧版的全机目标名；现在的目标名是它加上 <c>/&lt;SID&gt;</c>。</summary>
+    private const string LegacyTarget = "immurok/login";
     private readonly ILogger<CredentialStore> _log;
+    private readonly UserProfiles _profiles;
 
-    public CredentialStore(ILogger<CredentialStore> log) => _log = log;
+    public CredentialStore(ILogger<CredentialStore> log, UserProfiles profiles)
+    {
+        _log = log;
+        _profiles = profiles;
+    }
+
+    private static string TargetFor(System.Security.Principal.SecurityIdentifier sid) => $"{LegacyTarget}/{sid.Value}";
+
+    /// <summary>当前用户的目标名；没有当前用户时为 null。</summary>
+    private string? Target => _profiles.ActiveSid is { } sid ? TargetFor(sid) : null;
 
     public bool HasPassword() => TryRead(out _, out _);
 
-    public void Save(string username, string password)
+    public bool Save(string username, string password)
+    {
+        if (Target is not { } target)
+        {
+            _log.LogError("没有当前用户（控制台上没人登录），登录密码无处可存");
+            return false;
+        }
+        return Write(target, username, password);
+    }
+
+    private bool Write(string target, string username, string password)
     {
         byte[] blob = Encoding.Unicode.GetBytes(password);
         var handle = GCHandle.Alloc(blob, GCHandleType.Pinned);
@@ -26,14 +50,15 @@ public sealed class CredentialStore
             var cred = new CREDENTIAL
             {
                 Type = CRED_TYPE_GENERIC,
-                TargetName = TargetName,
+                TargetName = target,
                 UserName = username,
                 CredentialBlob = handle.AddrOfPinnedObject(),
                 CredentialBlobSize = (uint)blob.Length,
                 Persist = CRED_PERSIST_LOCAL_MACHINE,
             };
-            if (!CredWrite(ref cred, 0))
-                _log.LogError("CredWrite 失败: {Err}", Marshal.GetLastWin32Error());
+            if (CredWrite(ref cred, 0)) return true;
+            _log.LogError("CredWrite 失败: {Err}", Marshal.GetLastWin32Error());
+            return false;
         }
         finally
         {
@@ -47,7 +72,14 @@ public sealed class CredentialStore
     {
         username = "";
         password = "";
-        if (!CredRead(TargetName, CRED_TYPE_GENERIC, 0, out IntPtr credPtr))
+        return Target is { } target && Read(target, out username, out password);
+    }
+
+    private static bool Read(string target, out string username, out string password)
+    {
+        username = "";
+        password = "";
+        if (!CredRead(target, CRED_TYPE_GENERIC, 0, out IntPtr credPtr))
             return false;
         try
         {
@@ -70,12 +102,29 @@ public sealed class CredentialStore
 
     public void Clear()
     {
-        if (!CredDelete(TargetName, CRED_TYPE_GENERIC, 0))
+        if (Target is not { } target) return;
+        if (!CredDelete(target, CRED_TYPE_GENERIC, 0))
         {
             int err = Marshal.GetLastWin32Error();
             if (err != ERROR_NOT_FOUND)
                 _log.LogWarning("CredDelete 失败: {Err}", err);
         }
+    }
+
+    /// <summary>旧版全机那一条里存的用户名（用来认出它是谁的）；没有旧条目返回 null。</summary>
+    public string? LegacyUserName() => Read(LegacyTarget, out string user, out _) ? user : null;
+
+    public bool HasLegacy => Read(LegacyTarget, out _, out _);
+
+    /// <summary>把旧版全机那一条挪到 <paramref name="sid"/> 名下（他已有自己的就不覆盖），然后删掉旧条目。</summary>
+    public void MigrateLegacy(System.Security.Principal.SecurityIdentifier sid)
+    {
+        if (!Read(LegacyTarget, out string user, out string pass)) return;
+        string target = TargetFor(sid);
+        if (!Read(target, out _, out _) && !Write(target, user, pass))
+            return; // 没写成就留着旧条目，下次再试
+        CredDelete(LegacyTarget, CRED_TYPE_GENERIC, 0);
+        _log.LogInformation("旧版全机登录密码已迁移到用户名下");
     }
 
     /// <summary>
@@ -85,8 +134,23 @@ public sealed class CredentialStore
     /// 本就不存在也视为成功。
     /// </summary>
     public static bool DeleteStored()
-        => CredDelete(TargetName, CRED_TYPE_GENERIC, 0)
-           || Marshal.GetLastWin32Error() == ERROR_NOT_FOUND;
+    {
+        bool ok = CredDelete(LegacyTarget, CRED_TYPE_GENERIC, 0) || Marshal.GetLastWin32Error() == ERROR_NOT_FOUND;
+
+        // 各用户名下的条目：immurok/login/<SID>。
+        if (!CredEnumerate(LegacyTarget + "/*", 0, out uint count, out IntPtr list))
+            return ok && Marshal.GetLastWin32Error() == ERROR_NOT_FOUND;
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var cred = Marshal.PtrToStructure<CREDENTIAL>(Marshal.ReadIntPtr(list, i * IntPtr.Size));
+                if (!CredDelete(cred.TargetName, CRED_TYPE_GENERIC, 0)) ok = false;
+            }
+        }
+        finally { CredFree(list); }
+        return ok;
+    }
 
     // ---- P/Invoke ----
     private const uint CRED_TYPE_GENERIC = 1;
@@ -118,6 +182,9 @@ public sealed class CredentialStore
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CredDeleteW")]
     private static extern bool CredDelete(string target, uint type, uint flags);
+
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CredEnumerateW")]
+    private static extern bool CredEnumerate(string? filter, uint flags, out uint count, out IntPtr credentials);
 
     [DllImport("advapi32.dll")]
     private static extern void CredFree(IntPtr buffer);
