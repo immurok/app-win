@@ -108,6 +108,10 @@ $numericVersion = ($Version -split '-')[0]
 while (($numericVersion -split '\.').Count -lt 4) { $numericVersion += '.0' }
 Info "==> 版本 $Version（程序集 $numericVersion，$Configuration）"
 
+# 测试钩子构建（-p:TestHooks=true，服务里多出 TEST:* 管道命令）不得进安装包。
+# MSBuild 会把同名环境变量当属性读，所以环境变量也要挡；下面发布时再显式关掉，发布后按内容再查一遍。
+if ($env:TestHooks) { throw "环境变量 TestHooks 已设置（$env:TestHooks）：测试钩子构建不能打包，请先清掉它。" }
+
 # ---- 定位 ISCC（先做，免得编译半天最后卡在找不到编译器）----
 # 不写死「Inno Setup 6」这类目录名：winget 可能装到 per-user 目录，
 # 版本升级后目录名也会变（Inno Setup 7…）。优先级：显式参数 → PATH → 注册表 → 常见目录。
@@ -462,13 +466,22 @@ Credential Provider 的 ARM64 编译失败（退出码 $LASTEXITCODE）。
             -c $Configuration -r $rid --self-contained false `
             -p:Platform=$cppPlatform -p:PublishSingleFile=false `
             -p:Version=$Version -p:AssemblyVersion=$numericVersion -p:FileVersion=$numericVersion `
-            @extra -o $stage --nologo
+            -p:TestHooks=false @extra -o $stage --nologo
         if ($LASTEXITCODE -ne 0) { throw "$proj ($rid) 发布失败（退出码 $LASTEXITCODE）。" }
     }
 
     Copy-Item $cpDll $stage -Force
     Copy-Item (Join-Path $root 'ImmurokClient\Assets\immurok.ico') (Join-Path $stage 'immurok.ico') -Force
     Get-ChildItem $stage -Filter *.pdb -Recurse | Remove-Item -Force -ErrorAction SilentlyContinue
+
+    # 按内容确认没有把测试钩子编进去：带钩子的服务启动日志里有这个标记（.NET 字符串在程序集里是 UTF-16）。
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
+    $hookMarker = $latin1.GetString([Text.Encoding]::Unicode.GetBytes('IMMUROK_TEST_HOOKS_BUILD'))
+    foreach ($dll in Get-ChildItem $stage -Filter 'Immurok*.dll') {
+        if ($latin1.GetString([IO.File]::ReadAllBytes($dll.FullName)).Contains($hookMarker)) {
+            throw "$($dll.Name) 里有测试钩子（IMMUROK_TEST_HOOKS_BUILD），拒绝打包。"
+        }
+    }
 
     # WSL payload 应该已随 ImmurokClient 发布进 wsl\（见 ImmurokClient.csproj）。按内容核对，
     # 防的是发布步骤悄悄没带上，或带上的不是刚才校验过的那份。

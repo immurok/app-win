@@ -130,6 +130,11 @@ public sealed class CommandHandlers
         string[] parts = request.Split(IpcProtocol.Sep);
         string key = CommandKey(parts);
 
+#if IMMUROK_TEST_HOOKS
+        // 测试钩子：由开发机上的脚本直接发（不是安装目录里的可信客户端），所以不过调用方校验，只认当前用户。
+        if (parts[0] == TestVerb) return DenyIfNotOwner(caller, "TEST", out string testDeny) ? testDeny : null;
+#endif
+
         if (ReadOnlyCommands.Contains(key) || DeviceGatedForAll.Contains(key)) return null;
 
         if (_policy.Classify(caller) != CallerKind.TrustedClient)
@@ -187,6 +192,9 @@ public sealed class CommandHandlers
                 IpcProtocol.Wsl => await HandleWslAsync(parts, caller),
                 IpcProtocol.Pass   => HandlePass(parts, caller),
                 IpcProtocol.Auth   => await HandleAuthAsync(parts, caller, ct),
+#if IMMUROK_TEST_HOOKS
+                TestVerb => await HandleTestAsync(parts),
+#endif
                 // 取消进行中的指纹门：不做连接检查，尽力而为（客户端认证弹窗点取消时用）。
                 IpcProtocol.CancelGate => await HandleCancelGateAsync(),
                 // 功能开关：不要求设备在线（纯本地设置）。
@@ -375,6 +383,25 @@ public sealed class CommandHandlers
             ? $"{IpcProtocol.Status}:0::{IpcProtocol.StatusClaimedByOther}"
             : $"{IpcProtocol.Status}:0:";
     }
+
+#if IMMUROK_TEST_HOOKS
+    /// <summary>测试钩子的命令字。只存在于 -p:TestHooks=true 的构建里。</summary>
+    private const string TestVerb = "TEST";
+
+    /// <summary>TEST:STALE_RESUME —— 见 <see cref="BleManager.TestStaleResumeAsync"/>。</summary>
+    private async Task<string> HandleTestAsync(string[] parts)
+    {
+        if (parts.Length < 2) return IpcProtocol.ErrInvalidFormat;
+        switch (parts[1])
+        {
+            case "STALE_RESUME":
+                return await _ble.TestStaleResumeAsync().ConfigureAwait(false) is { } err
+                    ? $"{IpcProtocol.Error}:{err}" : IpcProtocol.Ok;
+            default:
+                return IpcProtocol.ErrUnknownCommand;
+        }
+    }
+#endif
 
     private long _foreignStatusLogTick = long.MinValue;
 

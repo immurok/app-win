@@ -88,6 +88,10 @@ public sealed class Worker : BackgroundService
     public override Task StartAsync(CancellationToken cancellationToken)
     {
         _log.LogInformation("ImmurokService 启动");
+#if IMMUROK_TEST_HOOKS
+        // 这个字符串同时是打包脚本认「带钩子的构建」的标记（build-installer.ps1 在程序集里找它），别改。
+        _log.LogWarning("测试钩子构建（TEST:* 命令可用），不得发布 [IMMUROK_TEST_HOOKS_BUILD]");
+#endif
         // 先认出控制台上是谁、把旧版全机数据归到人名下，再让 BLE 和管道开工——
         // 它们一上来就要按当前用户选设备、读绑定。
         _profiles.Refresh(force: true);

@@ -21,7 +21,7 @@ namespace ImmurokService.Ble;
 /// 通知从 RSP 特征以 Notify 到达；异步事件（0x21/0x23/0x11/0xF0/0xE1）单独路由，
 /// 其余视为在途命令的响应。
 /// </summary>
-public sealed class BleManager : IAsyncDisposable
+public sealed partial class BleManager : IAsyncDisposable
 {
     private readonly ILogger<BleManager> _log;
     private readonly ImmurokSecurity _security;
@@ -121,6 +121,8 @@ public sealed class BleManager : IAsyncDisposable
     /// 成本：每分钟一条 GET_STATUS（latency 20 下一次往返），有通知往来时不发。
     /// </summary>
     private const int IdleProbeSec = 60;
+    /// <summary>睡眠恢复后，这么近的时间内收到过设备数据就认为会话是活的，不必再探活。</summary>
+    private const int ResumeRecentRxMs = 10_000;
     /// <summary>最近一次收到通知（或会话建立）的时刻，Environment.TickCount64。</summary>
     private long _lastRxTick;
 
@@ -322,30 +324,37 @@ public sealed class BleManager : IAsyncDisposable
             // 取决于系统版本，靠不住；时间跳变是自证的。
             if (gap > TimeSpan.FromSeconds(_lastArmedSec + 20))
             {
-                _log.LogInformation("检测到系统从睡眠/休眠恢复（本拍实际间隔 {Sec}s），重建设备监听并立即回连",
+                _log.LogInformation("检测到系统从睡眠/休眠恢复（本拍实际间隔 {Sec}s），重建设备监听并复核会话",
                     (int)gap.TotalSeconds);
                 _backoffIndex = 0;
 
-                // 这一拍本该在 _lastTickUtc + _lastArmedSec 触发；在那之后才建起来的会话只可能是醒来后
-                // 新建的（睡着时什么都不跑）。醒来后定时器要过好几秒才补上这一拍，而用户摸一下设备、
-                // watcher 的回调 2 秒内就把会话建好了——以前这里不分新旧一律强拆，把刚建好的会话拆掉
-                // 重来，重建又是在 60 ms / latency 20 的链路上做服务发现，要十来秒。这段时间设备认为
-                // App 没连着，触摸只闪一下黄灯就被丢掉，用户在锁屏上摸了没反应
-                // （2026-11-30 用户日志：07:54:53 建好，07:54:57 被拆，07:55:10 才重新建好）。
-                bool builtAfterResume = _connected
-                    && _sessionStartUtc > _lastTickUtc + TimeSpan.FromSeconds(_lastArmedSec);
-                if (builtAfterResume)
+                // 以前这里不问青红皂白把手里的会话强拆重连，理由是「醒来时链路多半已经没了」。
+                // 两种真机情况都不是这样，强拆只会制造一段设备认为 App 没连着的空档——
+                // 这段时间触摸只闪一下黄灯就被丢掉，用户在锁屏上摸了没反应：
+                //   · 会话是醒来后新建的：定时器要过好几秒才补上这一拍，而用户摸一下设备、watcher 的
+                //     回调 2 秒内就把会话建好了。拆掉后在 60 ms / latency 20 的链路上重做服务发现要
+                //     十来秒（2026-11-30 用户日志：07:54:53 建好，:57 被拆，07:55:10 才重新建好）。
+                //   · 会话活过了睡眠：只支持 S0 低电量待机（Modern Standby）的机器，蓝牙链路在待机
+                //     期间一直连着。2026-12-02 开发机：待机 14 分钟后醒来，指纹匹配通知从旧会话上
+                //     照常收到并解了锁，2.5 秒后会话被强拆重建。
+                // 所以改成求证：系统说断了才按断开处理；系统说连着就看醒来后有没有收到过设备的数据，
+                // 没有再发一条命令探活（固件每次断连都清通知订阅，链路断过又被 HID 拉回来的话，
+                // 探活收不到回包，照样会重建）。
+                RestartWatcher(); // watcher 在睡眠后可能已停摆；已连接时它内部那次扫描不会碰设备
+                MarkDisconnectedIfLinkDead(force: false);
+                if (_connected)
                 {
-                    _log.LogInformation("会话是醒来后新建的，保留；只重建设备监听并探活");
-                    RestartWatcher(); // 已连接时内部那次扫描不会碰设备
-                    await ProbeLinkAsync("睡眠恢复").ConfigureAwait(false);
-                    return;
+                    long idleMs = Environment.TickCount64 - Volatile.Read(ref _lastRxTick);
+                    if (idleMs <= ResumeRecentRxMs)
+                        _log.LogInformation("醒来后已从设备收到过数据（{Ms} ms 前），会话保留", idleMs);
+                    else
+                    {
+                        _log.LogInformation("系统报告链路仍在，探活确认会话");
+                        await ProbeLinkAsync("睡眠恢复").ConfigureAwait(false);
+                        if (_connected) _log.LogInformation("探活有回包，会话保留");
+                    }
                 }
-
-                // 睡前留下的会话：醒来时链路多半已经没了，但 ConnectionStatusChanged 未必补发过来。
-                MarkDisconnectedIfLinkDead(force: true);
-                RestartWatcher();
-                return; // RestartWatcher 内部已经查了一遍
+                return;
             }
 
             // 漏掉的断开：ConnectionStatusChanged 偶尔不来（尤其恢复之后），

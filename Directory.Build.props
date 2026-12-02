@@ -16,6 +16,15 @@
     <PlatformTarget Condition="'$(PlatformTarget)' == ''">x64</PlatformTarget>
   </PropertyGroup>
 
+  <!--
+    测试钩子构建：dotnet build -p:TestHooks=true。编进服务的 TEST:* 管道命令，用来把服务摆进
+    靠外部操作凑不出来的状态（见 ImmurokService/Ble/BleManager.TestHooks.cs）。
+    带钩子的构建不得发布：packaging/build-installer.ps1 会拒绝打包。
+  -->
+  <PropertyGroup Condition="'$(TestHooks)' == 'true' And '$(MSBuildProjectExtension)' == '.csproj'">
+    <DefineConstants>$(DefineConstants);IMMUROK_TEST_HOOKS</DefineConstants>
+  </PropertyGroup>
+
   <!-- 版本/公司信息对所有项目通用。 -->
   <PropertyGroup>
     <Company>immurok</Company>
