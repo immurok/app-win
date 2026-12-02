@@ -44,6 +44,7 @@ public partial class SetupWizardWindow : FluentWindow
     private bool _cpRegistered;
     private bool _connected;
     private string _deviceName = "";
+    private string _connectBlock = ""; // 服务说的「不连」原因（IpcProtocol.StatusNotConsoleUser / StatusClaimedByOther），没有为空
     private bool _paired;          // 本地有 shared_key（PAIR:STATUS）
     private bool? _slotValid;      // 设备还认不认这把钥匙；null = 尚未复核
     private int _slotFailures;
@@ -150,6 +151,8 @@ public partial class SetupWizardWindow : FluentWindow
             string[] sp = status?.Split(IpcProtocol.Sep) ?? Array.Empty<string>();
             bool connected = sp.Length >= 2 && sp[1] == "1";
             _deviceName = sp.Length >= 3 && sp[2].Length > 0 ? sp[2] : "immurok IK-1";
+            // 未连接时服务可能带上原因（STATUS:0::<原因>）：这两种情况等多久都不会连上，得换一句话说。
+            _connectBlock = !connected && sp.Length >= 4 ? sp[3] : "";
 
             string? pair = pairT.Result;
             bool paired = pair?.Contains("PAIRED") == true && !pair.Contains("UNPAIRED");
@@ -287,7 +290,7 @@ public partial class SetupWizardWindow : FluentWindow
 
         // 页面只在它关心的状态变化时重建：每秒重建会让示意图动画不停从头起、按钮焦点丢失。
         // 换步骤时重建正是想要的（动画从头起动）。
-        string key = $"{CurrentStep}|{_serviceUp}|{_cpRegistered}|{_connected}|{_deviceName}|{Linked}|" +
+        string key = $"{CurrentStep}|{_serviceUp}|{_cpRegistered}|{_connected}|{_deviceName}|{_connectBlock}|{Linked}|" +
                      $"{_passConfigured}|{FpCount}|{_btOn}|{_busy}|{_message}|{_messageOk}";
         if (key == _renderKey) return;
         _renderKey = key;
@@ -486,6 +489,15 @@ public partial class SetupWizardWindow : FluentWindow
         else if (_connected)
         {
             p.Children.Add(StatusLabel(true, T("wizard.connect.connected", _deviceName)));
+        }
+        else if (_connectBlock == IpcProtocol.StatusNotConsoleUser)
+        {
+            // 服务只认坐在电脑前的那位用户：远程桌面里、或以别的账户身份运行时，等下去不会有结果。
+            p.Children.Add(StatusLabel(false, T("msg.dev.not_console_user")));
+        }
+        else if (_connectBlock == IpcProtocol.StatusClaimedByOther)
+        {
+            p.Children.Add(StatusLabel(false, T("msg.dev.claimed_other")));
         }
         else if (_btOn == false)
         {

@@ -7,8 +7,18 @@
     <UseWPF>true</UseWPF>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\immurok.ico</ApplicationIcon>
+    <!-- 常驻托盘的小程序，要的是占用小而不是吞吐量：
+         · 关掉并发回收：少一条后台回收线程和它预留的内存；界面上偶尔一次几毫秒的阻塞回收感觉不到。
+         · 关掉动态 PGO：不为热点方法保留插桩版本和统计数据。
+         · ConserveMemory（下面的 RuntimeHostConfigurationOption）：让回收器更积极地压缩、少留空洞。 -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>false</TieredPGO>
     <WslPayloadPath Condition="'$(WslPayloadPath)' == ''">$(MSBuildThisFileDirectory)..\packaging\wsl\immurok-wsl-payload.tar.gz</WslPayloadPath>
   </PropertyGroup>
+
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="7" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- Fluent / WinUI 观感控件库 -->

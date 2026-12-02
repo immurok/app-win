@@ -160,8 +160,8 @@ public sealed class CliServer : IAsyncDisposable
 
         if (cmd.StartsWith("APPROVE:", StringComparison.Ordinal))
         {
-            // imk agent 运行前授权：命令串仅供日志（Windows 无浮层，展示在 imk 终端）。
-            string commandStr = cmd[8..];
+            // imk agent 运行前授权。命令串只给用户看（imk 自己在终端打印），服务端不记：
+            // 参数里常带 token / 密码（curl -H "Authorization: ..."、mysql -p...），进了日志就是泄露。
             if (!_settings.ImkAgentEnabled)
             {
                 _log.LogInformation("imk agent 授权请求被拒：功能未开启");
@@ -169,7 +169,7 @@ public sealed class CliServer : IAsyncDisposable
             }
             // 触摸只授权给 owner 的请求（设计稿 §3.5）。
             if (DenyIfNotOwner(caller, "APPROVE") is { } denied) return denied;
-            _log.LogInformation("imk agent 授权请求：{Cmd}", commandStr);
+            _log.LogInformation("imk agent 授权请求（请触摸指纹）");
             bool ok = await _ble.AuthenticateAsync().ConfigureAwait(false);
             return ok ? "OK" : "DENY";
         }

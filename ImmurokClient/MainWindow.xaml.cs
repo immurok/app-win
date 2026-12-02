@@ -14,6 +14,11 @@ namespace ImmurokClient;
 
 public partial class MainWindow : FluentWindow
 {
+    // 窗口是按需新建的（App.EnsureWindow）：调用方常常在窗口还没 Loaded 时就要求跳到某一页，
+    // 那时导航了也会被 OnLoaded 里的首页导航盖掉。没 Loaded 就先记下，由 OnLoaded 当首页用。
+    private bool _loaded;
+    private Type? _startPage;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -21,6 +26,15 @@ public partial class MainWindow : FluentWindow
         // 窗口 Title 保持 "immurok"，任务栏 / Alt-Tab 不带版本。
         AppTitleBar.Title = $"immurok {Views.AboutPage.AppVersion}";
         Loaded += OnLoaded;
+        // 窗口关掉就销毁（App.EnsureWindow）。这两处是静态的订阅，不摘掉会把整个窗口连同
+        // 所有页面一直吊在内存里，等于没销毁。
+        // UnWatch 要在 Closing 里做：它按窗口句柄找记录，到 Closed 时句柄已销毁，会抛
+        // 「Could not get window handle」（踩过：异常还打断了后面的释放）。
+        Closing += (_, _) =>
+        {
+            try { SystemThemeWatcher.UnWatch(this); } catch (Exception) { /* 没挂上或句柄已失效 */ }
+        };
+        Closed += (_, _) => ApplicationThemeManager.Changed -= OnThemeChanged;
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
@@ -41,14 +55,21 @@ public partial class MainWindow : FluentWindow
             // 延到布局完成后再复位，确保新页面与其 ScrollViewer 已就位。
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(ResetContentScroll));
 
-        RootNavigation.Navigate(typeof(DevicePage));
+        _loaded = true;
+        RootNavigation.Navigate(_startPage ?? typeof(DevicePage));
+    }
+
+    private void GoTo(Type page)
+    {
+        if (_loaded) RootNavigation.Navigate(page);
+        else _startPage = page;
     }
 
     /// <summary>「功能」页安全横幅的「查看详情」落点：状态页。</summary>
-    public void GoToStatus() => RootNavigation.Navigate(typeof(StatusPage));
+    public void GoToStatus() => GoTo(typeof(StatusPage));
 
     /// <summary>应用更新通知的落点：关于页（那里有「立即更新」）。</summary>
-    public void GoToAbout() => RootNavigation.Navigate(typeof(AboutPage));
+    public void GoToAbout() => GoTo(typeof(AboutPage));
 
     private void OnThemeChanged(ApplicationTheme currentTheme, Color accent) => UpdateAppIcon();
 
@@ -60,7 +81,7 @@ public partial class MainWindow : FluentWindow
     public void GoToPairing()
     {
         DevicePage.FocusPairingOnLoad = true;
-        RootNavigation.Navigate(typeof(DevicePage));
+        GoTo(typeof(DevicePage));
     }
 
     /// <summary>

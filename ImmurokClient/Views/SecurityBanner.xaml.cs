@@ -24,7 +24,14 @@ public partial class SecurityBanner : UserControl
     public SecurityBanner()
     {
         InitializeComponent();
-        Loc.Instance.LanguageChanged += () => Render();
+        // 随 Loaded / Unloaded 挂摘：Loc 是进程级单例，在构造函数里订阅而不摘，
+        // 主窗口关掉后横幅（连同它所在的页面和窗口）会被这条订阅一直吊着回收不掉。
+        Loaded += (_, _) =>
+        {
+            Loc.Instance.LanguageChanged -= Render;
+            Loc.Instance.LanguageChanged += Render;
+        };
+        Unloaded += (_, _) => Loc.Instance.LanguageChanged -= Render;
     }
 
     public async Task RefreshAsync()
@@ -82,5 +89,5 @@ public partial class SecurityBanner : UserControl
     }
 
     private void OnDetailsClick(object sender, RoutedEventArgs e)
-        => (Application.Current?.MainWindow as MainWindow)?.GoToStatus();
+        => (Application.Current as App)?.GoToStatus();
 }

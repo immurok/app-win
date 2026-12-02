@@ -33,7 +33,8 @@
                                      VerticalAlignment="Center"
                                      Fill="{DynamicResource TextFillColorTertiaryBrush}" />
                             <TextBlock x:Name="ConnText" Grid.Column="1" Text="{loc:Tr common.querying}"
-                                       Style="{StaticResource BodyStrong}" VerticalAlignment="Center" />
+                                       Style="{StaticResource BodyStrong}" VerticalAlignment="Center"
+                                       TextWrapping="Wrap" />
                         </Grid>
                         <!-- 点这一行读取链路层实际连接参数（GET_CONN_PARAMS，固件 1.7.2+），与 macOS / Linux 一致。
                              尾部的小图标是「可点」的提示——以前只有鼠标指针变手形，没人知道能点。 -->

@@ -296,7 +296,11 @@ public sealed class CommandHandlers
         string key = CommandKey(parts);
         switch (key)
         {
-            case "STATUS": return $"{IpcProtocol.Status}:0:";
+            // 带上原因：不然远程桌面里的用户只会看到「等待蓝牙连接」，而系统蓝牙明明显示已连接。
+            // 只说「你不是坐在这台电脑前的那位」，不透露当前用户的任何状态。
+            case "STATUS":
+                NoteForeignStatusQuery(caller);
+                return $"{IpcProtocol.Status}:0::{IpcProtocol.StatusNotConsoleUser}";
             case "PAIR:STATUS": return $"{IpcProtocol.Ok}:UNPAIRED";
             case "PASS:STATUS": return $"{IpcProtocol.Ok}:NOTSET";
             case "SECURITY:STATUS" or "FEATURE:GET" or "SSHAGENT:STATUS" or "WSL:STATUS": return null;
@@ -365,10 +369,29 @@ public sealed class CommandHandlers
 
     private string HandleStatus()
     {
-        // STATUS → STATUS:1:deviceName | STATUS:0:
-        return _ble.IsConnected
-            ? $"{IpcProtocol.Status}:1:{_ble.DeviceName}"
+        // STATUS → STATUS:1:deviceName | STATUS:0: | STATUS:0::<原因>
+        if (_ble.IsConnected) return $"{IpcProtocol.Status}:1:{_ble.DeviceName}";
+        return _ble.ClaimedByOtherUserSeen
+            ? $"{IpcProtocol.Status}:0::{IpcProtocol.StatusClaimedByOther}"
             : $"{IpcProtocol.Status}:0:";
+    }
+
+    private long _foreignStatusLogTick = long.MinValue;
+
+    /// <summary>
+    /// 别的用户在问状态：十分钟记一条（客户端每秒问一次）。这条日志是排查「系统显示已连接、
+    /// App 说没连」时分清「服务没去连」和「服务不认这位调用方」的唯一线索。
+    /// </summary>
+    private void NoteForeignStatusQuery(CallerIdentity caller)
+    {
+        long now = Environment.TickCount64;
+        long last = Volatile.Read(ref _foreignStatusLogTick);
+        if (last != long.MinValue && now - last < 10 * 60_000) return;
+        Volatile.Write(ref _foreignStatusLogTick, now);
+        _log.LogWarning(
+            "状态查询来自非当前用户，按未连接回答（{Caller}；当前用户{Active}）。" +
+            "远程桌面会话、切换用户后留在后台的客户端、以其他账户身份运行的客户端都属于这种情况",
+            caller, _owner.IsSet ? "已认出" : "尚未认出");
     }
 
     /// <summary>INFO → OK:&lt;paired 0/1&gt;:&lt;battery 或 -1&gt;:&lt;fw 或 -&gt;:&lt;fpcount&gt;</summary>

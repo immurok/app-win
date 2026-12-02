@@ -234,7 +234,7 @@ public sealed class Worker : BackgroundService
             }
 
             SecurityIdentifier? sid = _profiles.ReadLegacyOwner() ?? SidFromLegacyCredential() ?? _profiles.ActiveSid;
-            if (sid is null || !sid.IsAccountSid())
+            if (sid is null || !sid.IsUserSid())
             {
                 if (!_legacyPending) _log.LogInformation("旧版全机数据暂时认不出归属，等有人登录后再迁移");
                 _legacyPending = true;
@@ -260,7 +260,7 @@ public sealed class Worker : BackgroundService
             if (string.IsNullOrEmpty(username)) return null;
             // Entra 账户存的是 AzureAD\upn，NTAccount 认；裸用户名按本机账户解析。
             var sid = (SecurityIdentifier)new NTAccount(username).Translate(typeof(SecurityIdentifier));
-            return sid.IsAccountSid() ? sid : null;
+            return sid.IsUserSid() ? sid : null;
         }
         catch (Exception ex)
         {

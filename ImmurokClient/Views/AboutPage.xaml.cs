@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -190,6 +192,7 @@ public partial class AboutPage : Page
 
         _busy = true;
         CheckBtn.IsEnabled = false;
+        UploadBtn.IsEnabled = false;
         UpdateBtn.Visibility = Visibility.Collapsed;
         NotesBar.IsOpen = false;
         _updateReady = false;
@@ -227,6 +230,7 @@ public partial class AboutPage : Page
         {
             _busy = false;
             CheckBtn.IsEnabled = true;
+            UploadBtn.IsEnabled = true;
         }
     }
 
@@ -238,6 +242,7 @@ public partial class AboutPage : Page
 
         _busy = true;
         CheckBtn.IsEnabled = false;
+        UploadBtn.IsEnabled = false;
         UpdateBtn.IsEnabled = false;
         OtaProgress.Visibility = Visibility.Visible;
         OtaProgress.Value = 0;
@@ -274,8 +279,152 @@ public partial class AboutPage : Page
         {
             _busy = false;
             CheckBtn.IsEnabled = true;
+            UploadBtn.IsEnabled = true;
             UpdateBtn.IsEnabled = true;
         }
+    }
+
+    // ---- 上传固件：选本地 .imfw → 固件信息确认窗 → 推送 ----
+
+    private async void OnUploadClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        await LoadCurrentVersionAsync();
+        if (_deviceVersion is null)
+        {
+            OtaStatus.Text = T("msg.ota.check_no_device");
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = T("msg.ota.pick_title"),
+            Filter = T("msg.ota.filter"),
+            CheckFileExists = true,
+        };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true) return;
+
+        byte[] data;
+        try
+        {
+            // 合法的包不会超过 Image B（216KB）+ 包头；先看大小，别把误选的大文件整个读进内存。
+            if (new FileInfo(dlg.FileName).Length > 1024 * 1024)
+            {
+                OtaStatus.Text = T("msg.ota.upload_invalid");
+                return;
+            }
+            data = await File.ReadAllBytesAsync(dlg.FileName);
+        }
+        catch (Exception ex)
+        {
+            OtaStatus.Text = T("msg.ota.read_fail", ex.Message);
+            return;
+        }
+
+        ImfwInfo? info = ImfwInfo.Parse(data);
+        if (info is null)
+        {
+            OtaStatus.Text = T("msg.ota.upload_invalid");
+            return;
+        }
+
+        // 包头不带固件版本（固件体是密文），目标版本只能从文件名里认，如 fw-1.9.1.xxxx-r.imfw。
+        string name = Path.GetFileName(dlg.FileName);
+        Match m = Regex.Match(name, @"\d+\.\d+\.\d+");
+        string message = T("msg.ota.upload_info",
+            "v" + _deviceVersion,
+            m.Success ? "v" + m.Value : T("common.unknown"),
+            name,
+            $"{data.Length / 1024.0:F1} KB",
+            info.Format,
+            $"0x{info.HardwareId:X4}",
+            info.SecVersion?.ToString() ?? "—")
+            + "\n\n" + T("msg.ota.upload_warn");
+        if (!MessageDialog.Confirm(Window.GetWindow(this), T("msg.ota.upload_title"), message,
+                MessageKind.Warning, T("about.ota.upload.ok")))
+            return;
+
+        _busy = true;
+        CheckBtn.IsEnabled = false;
+        UploadBtn.IsEnabled = false;
+        UpdateBtn.IsEnabled = false;
+        NotesBar.IsOpen = false;
+        OtaProgress.Visibility = Visibility.Visible;
+        OtaProgress.Value = 0;
+        OtaStatus.Text = T("msg.ota.progress");
+        try
+        {
+            FwUpdateResult res = await AppServices.Firmware.RunLocalUpdateAsync(
+                data,
+                stage => Dispatcher.Invoke(() => OtaStatus.Text = StageText(stage)),
+                pct => Dispatcher.Invoke(() => { OtaProgress.Value = pct; }));
+
+            if (res.Ok)
+            {
+                // 刷进去的不一定是官网最新版：先前的「发现新固件」结论作废，要升级重新检查。
+                UpdateBtn.Visibility = Visibility.Collapsed;
+                _updateReady = false;
+                LatestVerText.Text = "—";
+                await LoadCurrentVersionAsync();
+                OtaStatus.Text = res.Version is null
+                    ? T("msg.ota.done")
+                    : T("msg.ota.upload_done", res.Version);
+            }
+            else
+            {
+                OtaStatus.Text = res.ErrorCode switch
+                {
+                    "invalid" => T("msg.ota.upload_invalid"),
+                    "battery" => T("msg.ota.battery_low", FirmwareUpdateService.MinBatteryPct),
+                    "no_channel" => T("msg.ota.no_channel"),
+                    "timeout" => T("msg.ota.timeout"),
+                    "rejected" => T("msg.ota.upload_rejected"),
+                    "verify" => T("msg.ota.upload_verify_fail"),
+                    _ => T("msg.ota.fail", res.ErrorCode ?? ""),
+                };
+            }
+        }
+        finally
+        {
+            _busy = false;
+            CheckBtn.IsEnabled = true;
+            UploadBtn.IsEnabled = true;
+            UpdateBtn.IsEnabled = true;
+            OtaProgress.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    // ---- 导出调试信息 ----
+
+    private async void OnDebugExportClick(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            FileName = DebugExport.DefaultFileName,
+            Filter = T("msg.debug.filter"),
+            DefaultExt = ".zip",
+            AddExtension = true,
+            OverwritePrompt = true,
+            InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+        };
+        if (dlg.ShowDialog(Window.GetWindow(this)) != true) return;
+
+        DebugExportBtn.IsEnabled = false;
+        DebugStatus.Text = T("msg.debug.exporting");
+        DebugStatus.Visibility = Visibility.Visible;
+        try
+        {
+            await DebugExport.ExportAsync(dlg.FileName);
+            DebugStatus.Text = T("msg.debug.done", dlg.FileName);
+            // 在资源管理器里选中刚导出的包，用户接下来就是把它拖进邮件 / 工单。
+            try { System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{dlg.FileName}\""); }
+            catch { /* 打不开资源管理器不影响导出结果 */ }
+        }
+        catch (Exception ex)
+        {
+            DebugStatus.Text = T("msg.debug.fail", ex.Message);
+        }
+        finally { DebugExportBtn.IsEnabled = true; }
     }
 
     private static string StageText(FwStage stage) => stage switch

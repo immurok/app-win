@@ -93,13 +93,15 @@ public static class AppUpdate
 
             string tag = root.TryGetProperty("tag_name", out JsonElement t) ? t.GetString() ?? "" : "";
             string latestText = tag.TrimStart('v', 'V');
-            FwVersion? latest = FwVersion.Parse(latestText);
-            FwVersion? current = FwVersion.Parse(FwVersion.Normalize(CurrentVersion));
+            // 本机可能是预发布版（0.7.7-beta.1）：releases/latest 不含 pre-release，所以这里查不到别的 beta，
+            // 只会在同号或更高的正式版出来时提示（规则见 ReleaseVersion.IsUpgrade）。
+            var latest = ImmurokCommon.Versioning.ReleaseVersion.Parse(latestText);
+            var current = ImmurokCommon.Versioning.ReleaseVersion.Parse(CurrentVersion);
             if (latest is null || current is null) return new AppUpdateResult(AppUpdateState.Failed, null);
 
             ClientSettings.LastAppUpdateCheckUtc = DateTime.UtcNow;
 
-            if (latest.Value <= current.Value)
+            if (!ImmurokCommon.Versioning.ReleaseVersion.IsUpgrade(latest.Value, current.Value))
             {
                 Available = null;
                 return new AppUpdateResult(AppUpdateState.UpToDate, null);

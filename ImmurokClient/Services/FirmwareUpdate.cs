@@ -81,6 +81,32 @@ public sealed record FwCheckResult(bool Available, FwPlan Plan, string? DeviceVe
 public sealed record FwUpdateResult(bool Ok, string? ErrorCode, string? Version);
 
 /// <summary>
+/// .imfw 包头里主机看得到的字段（布局见 ota/ota-package.py，与 Service 的 OtaEngine 解析一致）。
+/// 固件体是密文，包头不带固件版本号；安全版本（反降级计数）只有 v2 格式才有。
+/// </summary>
+public sealed record ImfwInfo(int Format, int HardwareId, int FirmwareSize, int? SecVersion)
+{
+    private const uint Magic = 0x494D4657; // "IMFW"
+    private const int HeaderV1 = 96, HeaderV2 = 128;
+    private const int ImageBSize = 216 * 1024;
+
+    /// <summary>不是合法 .imfw（魔数 / 格式版本 / 长度不对）返回 null。</summary>
+    public static ImfwInfo? Parse(byte[] d)
+    {
+        if (d.Length < HeaderV1 || BitConverter.ToUInt32(d, 0) != Magic) return null;
+        int format = d[4];
+        if (format != 1 && format != 2) return null;
+        int headerSize = format >= 2 ? HeaderV2 : HeaderV1;
+        if (d.Length < headerSize) return null;
+        uint fwSize = BitConverter.ToUInt32(d, 8);
+        int body = d.Length - headerSize;
+        if (fwSize > ImageBSize || body > ImageBSize || body < fwSize) return null;
+        return new ImfwInfo(format, BitConverter.ToUInt16(d, 6), (int)fwSize,
+            format >= 2 ? BitConverter.ToUInt16(d, 0x0C) : null);
+    }
+}
+
+/// <summary>
 /// 客户端固件自动更新（对齐 macOS FirmwareUpdateService）：
 /// 拉取 manifest → 版本比较与规划 → 下载并校验 sha256 → 逐跳经 Service 的 OTA 通道推送 → 等待重连核对版本。
 /// HTTP 在用户会话内完成；实际 BLE OTA 仍由 Service 执行（复用 OTA:PUSH 流式管道）。
@@ -225,6 +251,76 @@ public sealed class FirmwareUpdateService
         }
 
         return new FwUpdateResult(true, null, m.Latest.Version);
+    }
+
+    // ---- 手动上传本地固件包（对齐 macOS uploadLocalPackage）----
+
+    /// <summary>
+    /// 推送用户选的本地 .imfw。包头不带固件版本（固件体是密文），所以不做版本核对：
+    /// 推完等设备断开再连回，把它重连后上报的版本带回去。验签 / 防回滚仍由设备把关。
+    /// </summary>
+    public async Task<FwUpdateResult> RunLocalUpdateAsync(
+        byte[] imfw,
+        Action<FwStage> onStage,
+        Action<int> onPercent,
+        CancellationToken ct = default)
+    {
+        if (ImfwInfo.Parse(imfw) is null) return new FwUpdateResult(false, "invalid", null);
+
+        if (await ReadBatteryAsync(ct).ConfigureAwait(false) is int batt && batt < MinBatteryPct)
+            return new FwUpdateResult(false, "battery", null);
+
+        onStage(FwStage.Pushing);
+        onPercent(0);
+        string terminal = await AppServices.Pipe.OtaPushStreamAsync(imfw, onPercent, ct).ConfigureAwait(false);
+        if (!terminal.Contains("DONE"))
+        {
+            // 终态帧是 ERROR:<OtaEngine 的原因串>：HEADER 被拒 = 硬件不符 / 反降级，END = 校验和 / 签名不过。
+            string code = terminal.Contains("OTA_NOT_AVAILABLE") ? "no_channel"
+                : terminal.Contains("TIMEOUT") ? "timeout"
+                : terminal.Contains("HEADER") ? "rejected"
+                : terminal.Contains("END") ? "verify"
+                : "transfer";
+            return new FwUpdateResult(false, code, null);
+        }
+
+        // DONE 已代表写入成功、设备正在重启；等它连回来只为拿到新版本号，等不到也按成功返回。
+        onStage(FwStage.WaitingReconnect);
+        string? version = await WaitForRebootAsync(ReconnectTimeoutSec, ct).ConfigureAwait(false);
+        return new FwUpdateResult(true, null, version);
+    }
+
+    /// <summary>
+    /// 等设备重启：先等断开（最多 15s，设备验签后才重启），再等连回并上报版本。
+    /// 返回重连后的版本；超时返回 null。
+    /// </summary>
+    private static async Task<string?> WaitForRebootAsync(int timeoutSec, CancellationToken ct)
+    {
+        try
+        {
+            var dropDeadline = DateTime.UtcNow.AddSeconds(15);
+            while (DateTime.UtcNow < dropDeadline && await ReadVersionAsync(ct).ConfigureAwait(false) is not null)
+                await Task.Delay(300, ct).ConfigureAwait(false);
+
+            var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (await ReadVersionAsync(ct).ConfigureAwait(false) is { } v) return v;
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) { }
+        return null;
+    }
+
+    /// <summary>设备当前上报的固件版本（归一化）；未连接或读不到返回 null。</summary>
+    private static async Task<string?> ReadVersionAsync(CancellationToken ct)
+    {
+        string? info = await AppServices.Pipe.InfoAsync(ct).ConfigureAwait(false);
+        // INFO -> OK:<paired>:<battery>:<fw 或 ->:<fpcount>
+        if (info is null || !info.StartsWith(IpcProtocol.Ok)) return null;
+        string[] p = info.Split(IpcProtocol.Sep);
+        return p.Length >= 4 && p[3] != "-" && p[3].Length > 0 ? FwVersion.Normalize(p[3]) : null;
     }
 
     /// <summary>读设备剩余电量（%）。读不到返回 null（不阻断升级）。</summary>

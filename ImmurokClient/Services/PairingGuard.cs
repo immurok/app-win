@@ -40,5 +40,5 @@ public static class PairingGuard
 
     /// <summary>跳到「设备」页并把焦点落在配对按钮上。</summary>
     public static void NavigateToPairing()
-        => (Application.Current?.MainWindow as MainWindow)?.GoToPairing();
+        => (Application.Current as App)?.GoToPairing();
 }

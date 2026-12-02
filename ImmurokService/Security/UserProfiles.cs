@@ -90,7 +90,7 @@ public sealed class UserProfiles
 
             SecurityIdentifier? sid = _session.GetActiveConsoleUserSid();
             // 只认普通账户：登录界面的会话属主是 SYSTEM / 窗口管理器之类，不是「用户」。
-            if (sid is null || !sid.IsAccountSid() || (_active is not null && sid.Equals(_active))) return;
+            if (sid is null || !sid.IsUserSid() || (_active is not null && sid.Equals(_active))) return;
 
             _active = sid;
             _account = _session.GetActiveConsoleUser();
@@ -136,16 +136,30 @@ public sealed class UserProfiles
     /// <summary>
     /// 服务现在能不能去连这台设备：要有当前用户，且设备没被别的用户认领。
     /// </summary>
-    public bool MayConnect(string deviceId)
+    public bool MayConnect(string deviceId) => CheckConnect(deviceId) == ConnectVerdict.Allowed;
+
+    /// <summary><see cref="CheckConnect"/> 的结论。</summary>
+    public enum ConnectVerdict
+    {
+        Allowed,
+        /// <summary>服务启动后控制台上还没有人登录过。</summary>
+        NoActiveUser,
+        /// <summary>这台设备记在本机另一个 Windows 账户名下。</summary>
+        ClaimedByOther,
+    }
+
+    /// <summary>同 <see cref="MayConnect"/>，但说出不能连的原因（供日志和界面提示）。</summary>
+    public ConnectVerdict CheckConnect(string deviceId)
     {
         SecurityIdentifier? sid = ActiveSid;
-        if (sid is null) return false;
+        if (sid is null) return ConnectVerdict.NoActiveUser;
         lock (_lock)
         {
             foreach (var (owner, id) in Claims())
-                if (owner != sid.Value && string.Equals(id, deviceId, StringComparison.OrdinalIgnoreCase)) return false;
+                if (owner != sid.Value && string.Equals(id, deviceId, StringComparison.OrdinalIgnoreCase))
+                    return ConnectVerdict.ClaimedByOther;
         }
-        return true;
+        return ConnectVerdict.Allowed;
     }
 
     private Dictionary<string, string> Claims()

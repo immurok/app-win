@@ -91,7 +91,12 @@ public partial class DevicePage : Page
             string[] p = status.Split(IpcProtocol.Sep);
             connected = p.Length >= 2 && p[1] == "1";
             string name = p.Length >= 3 ? p[2] : "";
-            ConnText.Text = connected ? T("msg.dev.connected", name) : T("msg.dev.not_connected");
+            // 未连接时服务可能带上原因（STATUS:0::<原因>），照实说，别让用户对着系统蓝牙里的「已连接」干等。
+            string why = !connected && p.Length >= 4 ? p[3] : "";
+            ConnText.Text = connected ? T("msg.dev.connected", name)
+                : why == IpcProtocol.StatusNotConsoleUser ? T("msg.dev.not_console_user")
+                : why == IpcProtocol.StatusClaimedByOther ? T("msg.dev.claimed_other")
+                : T("msg.dev.not_connected");
         }
         ConnDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,
             connected ? Ui.Success : Ui.Tertiary);

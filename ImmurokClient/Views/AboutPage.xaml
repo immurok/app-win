@@ -24,8 +24,6 @@
                     </StackPanel>
                 </Grid>
 
-                <c:SettingCard Icon="Info24" Title="immurok for Windows" Description="{loc:Tr about.desc}" />
-
                 <!-- 应用更新：查 GitHub Release，每天自动查一次只提示；点「立即更新」才下载、校验并静默安装（Services/AppUpdate.cs） -->
                 <c:SettingCard Icon="ArrowCircleDown24" Title="{loc:Tr about.app}" Description="{loc:Tr about.app.desc}">
                     <c:SettingCard.Action>
@@ -47,7 +45,14 @@
                 <!-- 固件更新：「检查更新」放标题行右侧；发现新版后「更新」出现在版本信息下方 -->
                 <c:SettingCard Icon="ArrowSync24" Title="{loc:Tr about.ota}" Description="{loc:Tr about.ota.desc}">
                     <c:SettingCard.Action>
-                        <ui:Button x:Name="CheckBtn" Content="{loc:Tr about.ota.check}" Appearance="Secondary" Click="OnCheckClick" />
+                        <!-- 「上传固件」：选本地 .imfw，弹出固件信息确认后推送（OnUploadClick） -->
+                        <!-- 上下排列、等宽：两个按钮并排时长文案语言（德语 / 俄语）会把标题说明挤得很窄 -->
+                        <StackPanel>
+                            <ui:Button x:Name="CheckBtn" Content="{loc:Tr about.ota.check}" Appearance="Secondary" Click="OnCheckClick"
+                                       HorizontalAlignment="Stretch" />
+                            <ui:Button x:Name="UploadBtn" Content="{loc:Tr about.ota.upload}" Icon="{ui:SymbolIcon ArrowUpload24}"
+                                       Appearance="Secondary" Click="OnUploadClick" HorizontalAlignment="Stretch" Margin="0,8,0,0" />
+                        </StackPanel>
                     </c:SettingCard.Action>
                     <StackPanel Margin="38,12,0,0">
                         <!-- 当前 / 最新版本 -->
@@ -77,6 +82,16 @@
                                      Visibility="Collapsed" Margin="0,12,0,0" />
                         <TextBlock x:Name="OtaStatus" Text="" Style="{StaticResource StatusLine}" FontSize="12" Margin="0,8,0,0" />
                     </StackPanel>
+                </c:SettingCard>
+
+                <!-- 调试信息：导出 zip（清洗过的日志 + 系统基本信息），给用户反馈问题用（Services/DebugExport.cs） -->
+                <c:SettingCard Icon="Bug24" Title="{loc:Tr about.debug}" Description="{loc:Tr about.debug.desc}">
+                    <c:SettingCard.Action>
+                        <ui:Button x:Name="DebugExportBtn" Content="{loc:Tr about.debug.export}" Icon="{ui:SymbolIcon ArrowExportUp24}"
+                                   Appearance="Secondary" Click="OnDebugExportClick" />
+                    </c:SettingCard.Action>
+                    <TextBlock x:Name="DebugStatus" Text="" Style="{StaticResource StatusLine}" FontSize="12"
+                               TextWrapping="Wrap" Margin="38,10,0,0" Visibility="Collapsed" />
                 </c:SettingCard>
             </StackPanel>
         </c:PageContainer>

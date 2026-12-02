@@ -212,8 +212,50 @@ public sealed class BleManager : IAsyncDisposable
         _log.LogInformation("当前用户已切换，重新选择设备");
         _lastKnownDeviceId = _profiles.ActiveDeviceId;
         _gateBudget.Reset(); // 上一个用户触摸换来的免门额度不能留给下一个用户
+        // 「不连」的原因是相对上一个用户说的，换人后重新判断、重新记日志。
+        Volatile.Write(ref _claimedSkipTick, long.MinValue);
+        Interlocked.Exchange(ref _lastRefusal, -1);
         if (_connected) HandleDisconnect();
         else KickReconnect();
+    }
+
+    // ---- 「不连」的原因：给日志和界面 ----
+    // MayConnect 拒绝时以前一声不吭，日志里只剩一句「未在已配对设备中找到 immurok」，
+    // 和设备真不在身边分不出来（2026-12 用户报告排查时踩到）。
+
+    private long _claimedSkipTick = long.MinValue;
+    private int _lastRefusal = -1;            // 上次记日志时的 ConnectVerdict
+    private long _lastRefusalLogTick;
+    /// <summary>看门狗最慢 60 s 扫一轮，留出一轮半的余量。</summary>
+    private const int ClaimedHintWindowMs = 90_000;
+    private const int RefusalLogEveryMs = 10 * 60_000;
+
+    /// <summary>
+    /// 最近一轮扫描里，有一台系统蓝牙已连接的设备因为记在本机另一个 Windows 账户名下而没去连。
+    /// 仅供界面提示：被认领的 id 不一定就是用户手里这台，但「系统显示已连接、App 却不连」时多半是。
+    /// </summary>
+    public bool ClaimedByOtherUserSeen
+    {
+        get
+        {
+            long t = Volatile.Read(ref _claimedSkipTick);
+            return !_connected && t != long.MinValue && Environment.TickCount64 - t < ClaimedHintWindowMs;
+        }
+    }
+
+    /// <summary>原因变了立刻记一条，不变则十分钟一条——扫描每几秒一轮，不能每轮都刷。</summary>
+    private void NoteConnectRefused(UserProfiles.ConnectVerdict verdict)
+    {
+        long now = Environment.TickCount64;
+        int v = (int)verdict;
+        if (Interlocked.Exchange(ref _lastRefusal, v) == v
+            && now - Volatile.Read(ref _lastRefusalLogTick) < RefusalLogEveryMs) return;
+        Volatile.Write(ref _lastRefusalLogTick, now);
+
+        if (verdict == UserProfiles.ConnectVerdict.NoActiveUser)
+            _log.LogWarning("不连接设备：还没认出当前用户（控制台上没人登录，或用户只在远程桌面会话里）");
+        else
+            _log.LogWarning("不连接设备：它记在本机另一个 Windows 账户名下（那个账户登录时才连；要换人用需先在那个账户里解除绑定）");
     }
 
     // ============ 发现 / 连接（枚举已配对设备）============
@@ -283,7 +325,24 @@ public sealed class BleManager : IAsyncDisposable
                 _log.LogInformation("检测到系统从睡眠/休眠恢复（本拍实际间隔 {Sec}s），重建设备监听并立即回连",
                     (int)gap.TotalSeconds);
                 _backoffIndex = 0;
-                // 醒来时链路多半已经没了，但 ConnectionStatusChanged 未必补发过来。
+
+                // 这一拍本该在 _lastTickUtc + _lastArmedSec 触发；在那之后才建起来的会话只可能是醒来后
+                // 新建的（睡着时什么都不跑）。醒来后定时器要过好几秒才补上这一拍，而用户摸一下设备、
+                // watcher 的回调 2 秒内就把会话建好了——以前这里不分新旧一律强拆，把刚建好的会话拆掉
+                // 重来，重建又是在 60 ms / latency 20 的链路上做服务发现，要十来秒。这段时间设备认为
+                // App 没连着，触摸只闪一下黄灯就被丢掉，用户在锁屏上摸了没反应
+                // （2026-11-30 用户日志：07:54:53 建好，07:54:57 被拆，07:55:10 才重新建好）。
+                bool builtAfterResume = _connected
+                    && _sessionStartUtc > _lastTickUtc + TimeSpan.FromSeconds(_lastArmedSec);
+                if (builtAfterResume)
+                {
+                    _log.LogInformation("会话是醒来后新建的，保留；只重建设备监听并探活");
+                    RestartWatcher(); // 已连接时内部那次扫描不会碰设备
+                    await ProbeLinkAsync("睡眠恢复").ConfigureAwait(false);
+                    return;
+                }
+
+                // 睡前留下的会话：醒来时链路多半已经没了，但 ConnectionStatusChanged 未必补发过来。
                 MarkDisconnectedIfLinkDead(force: true);
                 RestartWatcher();
                 return; // RestartWatcher 内部已经查了一遍
@@ -460,6 +519,10 @@ public sealed class BleManager : IAsyncDisposable
                 if (_connected) break;
                 bool aepConnected = info.Properties.TryGetValue(AepIsConnected, out object? v) && v is true;
                 if (!probeAll && !aepConnected) continue;
+                // 系统蓝牙里连着、却因为记在别的账户名下而不去连的设备：记个时间，界面据此换一句提示
+                // （否则用户看到的是「系统显示已连接，App 一直等待蓝牙连接」）。
+                if (aepConnected && _profiles.CheckConnect(info.Id) == UserProfiles.ConnectVerdict.ClaimedByOther)
+                    Volatile.Write(ref _claimedSkipTick, Environment.TickCount64);
                 probed++;
                 await TryConnectDeviceAsync(info.Id, info.Name);
             }
@@ -488,7 +551,8 @@ public sealed class BleManager : IAsyncDisposable
         // 初始枚举期间的 Added 是既有设备（与启动全探重复），照常排队；
         // 枚举结束后才冒出来的是用户刚在系统蓝牙里配对的，插队。
         bool fresh = _watcherEnumerated && ReferenceEquals(sender, _watcher);
-        if (fresh) _log.LogInformation("检测到新配对的 BLE 设备，优先探测: {Name}", info.Name);
+        // 不记设备名：这时还不知道它是不是 immurok，用户别的蓝牙设备的名字（常带人名）不该进日志。
+        if (fresh) _log.LogInformation("检测到新配对的 BLE 设备，优先探测");
         await TryConnectDeviceAsync(info.Id, info.Name, priority: fresh);
     }
 
@@ -572,7 +636,12 @@ public sealed class BleManager : IAsyncDisposable
         {
             if (_connected) return;
             // 别的用户认领的设备不碰；控制台上还没人登录时谁的也不连（见 UserProfiles）。
-            if (!_profiles.MayConnect(deviceId)) return;
+            UserProfiles.ConnectVerdict verdict = _profiles.CheckConnect(deviceId);
+            if (verdict != UserProfiles.ConnectVerdict.Allowed)
+            {
+                NoteConnectRefused(verdict);
+                return;
+            }
 
             // 识别阶段（下面两个调用）可被新配对的设备打断；优先连接自己不可打断。
             CancellationToken idCt = default;
@@ -888,7 +957,8 @@ public sealed class BleManager : IAsyncDisposable
             packet[1] = (byte)payload.Length;
             Array.Copy(payload, 0, packet, 2, payload.Length);
 
-            _log.LogDebug("TX cmd=0x{Cmd:X2} [{Hex}]", (byte)command, Convert.ToHexString(packet));
+            _log.LogDebug("TX cmd=0x{Cmd:X2} [{Hex}]", (byte)command,
+                IsSecretBearing(command) ? RedactFrame(packet) : Convert.ToHexString(packet));
 
             // WriteWithResponse 要等对端 ATT ACK。设备执行完命令立刻重启的场景（SLOT_CLEAR
             // 自清槽、FACTORY_RESET）里这个 ACK 永远不会回来，链路断开时 WinRT 直接抛
@@ -947,6 +1017,43 @@ public sealed class BleManager : IAsyncDisposable
         }
     }
 
+    // ============ 日志脱敏 ============
+    //
+    // 日志文件 owner 可读（%ProgramData%\immurok\logs），而且会被用户原样贴进工单 / issue。
+    // 收发帧里会出现秘密原文：KEY_WRITE 的载荷是 API key / TOTP 种子，KEY_READ 的回包是 API key，
+    // KEY_OTP_GET 的回包（或指纹门结果帧）是当前验证码。这些帧只记「首字节 + 长度」，其余照常整帧转储。
+
+    /// <summary>载荷或回包可能带秘密 / 密钥材料的命令：收发都不整帧转储。</summary>
+    private static bool IsSecretBearing(ImmurokCommand c) => c is
+        ImmurokCommand.KeyRead or ImmurokCommand.KeyWrite or ImmurokCommand.KeyOtpGet
+        or ImmurokCommand.KeyResult or ImmurokCommand.KeySign or ImmurokCommand.KeyGetPub
+        or ImmurokCommand.KeyGenerate
+        or ImmurokCommand.PairInit or ImmurokCommand.PairConfirm or ImmurokCommand.Challenge;
+
+    /// <summary>只留首字节（命令码 / 状态码）与总长度。</summary>
+    private static string RedactFrame(byte[] frame)
+        => frame.Length == 0 ? "len=0" : $"{frame[0]:X2}.. len={frame.Length}";
+
+    /// <summary>
+    /// 收到的帧怎么进日志。只有两类整帧转储：不超过 2 字节的状态帧（装不下秘密），
+    /// 以及「在途命令不带秘密、且没有指纹门挂着」时的回包。指纹门挂着时结果帧可能是验证码；
+    /// 没有在途命令时来的长帧可能是迟到的 KEY_READ 回包——都只记首字节与长度。
+    /// </summary>
+    private string RxForLog(byte[] data)
+    {
+        if (data.Length <= 2) return Convert.ToHexString(data);
+        // 已知的异步事件帧：指纹匹配通知（page id + MAC）、录入进度、连接参数更新，不含秘密。
+        if ((data[0] == NotifyOpcode.SignedFpMatch && data.Length == 11)
+            || (data[0] == NotifyOpcode.EnrollProgress && data.Length == 4)
+            || (data[0] == NotifyOpcode.PairStatus && data.Length == 6))
+            return Convert.ToHexString(data);
+
+        bool plain;
+        lock (_pendingLock)
+            plain = _pendingResponse is not null && !IsSecretBearing(_pendingCommandCode);
+        return plain && _pendingFpGate is null ? Convert.ToHexString(data) : RedactFrame(data);
+    }
+
     // ============ 通知分发 ============
 
     private void OnRspValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
@@ -954,7 +1061,7 @@ public sealed class BleManager : IAsyncDisposable
         byte[] data = args.CharacteristicValue.ToArray();
         if (data.Length == 0) return;
 
-        _log.LogDebug("RX [{Hex}]", Convert.ToHexString(data));
+        _log.LogDebug("RX [{Hex}]", RxForLog(data));
         _rspTimeouts = 0; // 通知通道是活的
         Volatile.Write(ref _lastRxTick, Environment.TickCount64);
 
@@ -1087,7 +1194,8 @@ public sealed class BleManager : IAsyncDisposable
             {
                 // 没有在途命令却收到帧 —— 这是一条我们尚未识别的设备事件。
                 // 抬到 Information：不出声的话，固件发了什么永远查不出来。
-                _log.LogInformation("收到未识别的设备通知（无在途命令）: [{Hex}]", Convert.ToHexString(data));
+                // 只记首字节与长度：迟到的 KEY_READ / OTP 回包也会落到这里，整帧转储会把秘密写进日志。
+                _log.LogInformation("收到未识别的设备通知（无在途命令）: [{Hex}]", RedactFrame(data));
                 return;
             }
             tcs.TrySetResult(data);
@@ -2018,7 +2126,7 @@ public sealed class BleManager : IAsyncDisposable
             if (g is null) return (null, GateFailureOr(SignFailure.Error));
             if (g[0] != (byte)ImmurokStatus.Ok)
             {
-                _log.LogWarning("KEY_SIGN 门结果异常: [{Hex}]", Convert.ToHexString(g));
+                _log.LogWarning("KEY_SIGN 门结果异常: [{Hex}]", RedactFrame(g));
                 return (null, SignFailure.Error);
             }
         }

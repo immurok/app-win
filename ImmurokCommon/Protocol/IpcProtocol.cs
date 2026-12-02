@@ -31,7 +31,12 @@ public static class IpcProtocol
     public const string Feature     = "FEATURE";
     /// <summary>指纹注入信号轮询。INJECT:POLL -&gt; OK:&lt;pageId&gt;（有一次非锁屏态指纹匹配可用于注入，取用并消费）| OK（无）。</summary>
     public const string Inject      = "INJECT";
-    public const string Security    = "SECURITY";      // SECURITY:STATUS -> OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=..
+    // STATUS 未连接时可选的原因后缀：STATUS:0::<原因>（第 3 段设备名留空）。老客户端只看前两段。
+    /// <summary>调用方不是坐在这台电脑前的那位用户（远程桌面、后台会话、以其他账户身份运行）。</summary>
+    public const string StatusNotConsoleUser = "NOT_CONSOLE_USER";
+    /// <summary>系统蓝牙里连着一台设备，但它记在本机另一个 Windows 账户名下，服务不去连。</summary>
+    public const string StatusClaimedByOther = "CLAIMED";
+    public const string Security    = "SECURITY";     // SECURITY:STATUS -> OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=..
     public const string SecurityStatus = "STATUS";
     public const string InjectPoll  = "POLL";
 
