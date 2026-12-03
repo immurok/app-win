@@ -36,7 +36,7 @@ public static class IpcProtocol
     public const string StatusNotConsoleUser = "NOT_CONSOLE_USER";
     /// <summary>系统蓝牙里连着一台设备，但它记在本机另一个 Windows 账户名下，服务不去连。</summary>
     public const string StatusClaimedByOther = "CLAIMED";
-    public const string Security    = "SECURITY";     // SECURITY:STATUS -> OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=..
+    public const string Security    = "SECURITY";     // SECURITY:STATUS -> OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=..;cred_store=..
     public const string SecurityStatus = "STATUS";
     public const string InjectPoll  = "POLL";
 
