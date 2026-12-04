@@ -75,6 +75,7 @@
   "features.ssh.hint": "SSH-/git-Vorgänge mit Schlüsseln auf dem Gerät signieren, per Fingerabdruck autorisiert.",
   "features.subtitle": "Einzelne Funktionen ein- oder ausschalten",
   "features.unlock": "Bildschirm entsperren",
+  "features.unlock.entra_account": "⚠ Dies ist ein Geschäfts-, Schul- oder Unikonto. Wenn es kein Passwort hat und Sie sich mit einem Passkey oder einer Authenticator-App anmelden, kann das Entsperren per Fingerabdruck hier nicht funktionieren. Andere Funktionen sind nicht betroffen.",
   "features.unlock.hint": "Bei erkanntem Fingerabdruck das gespeicherte Passwort absenden, um den Sperrbildschirm zu entsperren.",
   "features.unlock.nopassword": "⚠ Anmeldepasswort nicht eingerichtet. Diese Funktion bleibt inaktiv. Richten Sie es auf der Seite „Einrichtung“ ein.",
   "fp.auth": "Authentifizierungs-Fingerabdrücke",

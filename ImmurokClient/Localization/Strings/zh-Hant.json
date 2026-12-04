@@ -75,6 +75,7 @@
   "features.ssh.hint": "用裝置上的金鑰為 SSH/git 操作簽名，每次簽名需指紋授權。",
   "features.subtitle": "逐項開啟或關閉各功能",
   "features.unlock": "螢幕解鎖",
+  "features.unlock.entra_account": "⚠ 這是公司或學校帳戶。如果它沒有密碼，只用通行金鑰或驗證器登入，指紋解鎖在這裡無法使用。其他功能不受影響。",
   "features.unlock.hint": "指紋比對通過時自動提交已儲存的密碼解鎖螢幕。",
   "features.unlock.nopassword": "⚠ 尚未設定登入密碼，該功能不會生效。請在「設定」頁中設定。",
   "fp.auth": "認證指紋",

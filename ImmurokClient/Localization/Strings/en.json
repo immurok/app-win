@@ -75,6 +75,7 @@
   "features.ssh.hint": "Sign SSH/git operations with keys held on the device, authorized by fingerprint.",
   "features.subtitle": "Turn individual capabilities on or off",
   "features.unlock": "Screen Unlock",
+  "features.unlock.entra_account": "⚠ This is a work or school account. If it has no password and you sign in with a passkey or an authenticator app, fingerprint unlock cannot work here. Other features are not affected.",
   "features.unlock.hint": "Submit your saved password to unlock the lock screen when your fingerprint matches.",
   "features.unlock.nopassword": "⚠ Login password not configured — this feature stays inactive. Set it on the Settings page.",
   "fp.auth": "Auth fingerprints",

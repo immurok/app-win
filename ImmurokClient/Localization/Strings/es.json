@@ -75,6 +75,7 @@
   "features.ssh.hint": "Firma operaciones SSH/git con las claves del dispositivo, autorizadas por huella.",
   "features.subtitle": "Activa o desactiva cada capacidad",
   "features.unlock": "Desbloqueo de pantalla",
+  "features.unlock.entra_account": "⚠ Esta es una cuenta profesional o educativa. Si no tiene contraseña e inicias sesión con una passkey o una app de autenticación, el desbloqueo con huella no puede funcionar aquí. Las demás funciones no se ven afectadas.",
   "features.unlock.hint": "Envía tu contraseña guardada para desbloquear la pantalla cuando la huella coincide.",
   "features.unlock.nopassword": "⚠ Contraseña de inicio de sesión no configurada: la función no se activará. Configúrala en Ajustes.",
   "fp.auth": "Huellas de autenticación",

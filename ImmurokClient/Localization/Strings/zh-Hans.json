@@ -75,6 +75,7 @@
   "features.ssh.hint": "用设备上的密钥为 SSH/git 操作签名，每次签名需指纹授权。",
   "features.subtitle": "逐项开启或关闭各功能",
   "features.unlock": "屏幕解锁",
+  "features.unlock.entra_account": "⚠ 这是工作或学校账户。如果它没有密码，只用通行密钥或验证器登录，指纹解锁在这里无法使用。其他功能不受影响。",
   "features.unlock.hint": "指纹匹配时自动提交已保存的密码解锁屏幕。",
   "features.unlock.nopassword": "⚠ 尚未配置登录密码，该功能不会生效。请在「设置」页中设置。",
   "fp.auth": "认证指纹",

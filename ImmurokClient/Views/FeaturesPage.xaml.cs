@@ -65,8 +65,11 @@ public partial class FeaturesPage : Page
 
             // 解锁依赖已配置的登录密码，没配就点亮提示（开关仍可开，只是不会生效）。
             string? pass = await AppServices.Pipe.PassStatusAsync();
-            UnlockWarn.Visibility = pass?.Contains("CONFIGURED") == true
-                ? Visibility.Collapsed : Visibility.Visible;
+            bool configured = pass?.Contains("CONFIGURED") == true;
+            UnlockWarn.Visibility = configured ? Visibility.Collapsed : Visibility.Visible;
+            // 无密码账户（只用通行密钥）只出现在 Entra 账户上，没存密码时说明一下。不看「仅 Hello 登录」开关：它开着时有密码的账户照样能解锁（2026-12-04 实测）。
+            UnlockEntraWarn.Visibility = !configured && LogonName.IsEntraAccount()
+                ? Visibility.Visible : Visibility.Collapsed;
         }
         finally { _loading = false; }
     }

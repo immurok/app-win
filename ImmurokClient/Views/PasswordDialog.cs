@@ -57,6 +57,15 @@ internal static class PasswordDialog
         var pb1 = new Wpf.Ui.Controls.PasswordBox();
         panel.Children.Add(pb1);
 
+        // 设置页和向导都从这里输密码：无密码账户的用户在这一步最需要知道「不是你输错了」。
+        if (Services.LogonName.IsEntraAccount())
+        {
+            var helloNote = Helpers.Ui.Text(Loc.Instance.T("features.unlock.entra_account"), "CaptionCaution");
+            helloNote.Margin = new Thickness(0, 8, 0, 0);
+            helloNote.TextWrapping = TextWrapping.Wrap;
+            panel.Children.Add(helloNote);
+        }
+
         var errText = Helpers.Ui.Text("", "CaptionCritical");
         errText.Margin = new Thickness(0, 8, 0, 0);
         errText.TextWrapping = TextWrapping.Wrap;

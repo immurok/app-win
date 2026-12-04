@@ -202,6 +202,8 @@ public static class DebugExport
 
         Section("Account");
         Row("Account type", Try(AccountType));
+        Row("Sign-in name form", Try(LogonNameForm));
+        Row("Last password check (this run)", LogonCheck.LastOutcome ?? "none");
         Row("Privileges", Try(Privileges));
         Row("Computer joined to", Try(JoinState));
         Row("Windows Hello-only sign-in", Try(PasswordlessOnly));
@@ -264,6 +266,17 @@ public static class DebugExport
                         $"interval {iv * 1.25:0.##} ms, latency {p[2]}, supervision timeout {to * 10} ms"));
             }
 
+            // 解锁要「开关开着 + 存了密码」两样都有；少哪样以前从导出里看不出来。
+            string? feat = await AppServices.Pipe.FeatureGetAsync().ConfigureAwait(false);
+            if (feat is not null && feat.StartsWith(IpcProtocol.Ok + IpcProtocol.Sep))
+            {
+                string[] p = feat.Split(IpcProtocol.Sep);
+                if (p.Length >= 2) row("Fingerprint unlock", p[1] == "1" ? "on" : "off");
+            }
+            string? pass = await AppServices.Pipe.PassStatusAsync().ConfigureAwait(false);
+            if (pass is not null && pass.StartsWith(IpcProtocol.Ok))
+                row("Sign-in password saved", pass.Contains("CONFIGURED") ? "yes" : "no");
+
             string? sec = await AppServices.Pipe.SecurityStatusAsync().ConfigureAwait(false);
             // OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=set|unset
             if (sec is not null && sec.StartsWith(IpcProtocol.Ok + IpcProtocol.Sep))
@@ -306,14 +319,29 @@ public static class DebugExport
     private static string AccountType()
     {
         string domain = Environment.UserDomainName;
-        if (string.Equals(domain, "AzureAD", StringComparison.OrdinalIgnoreCase))
-            return "Work or school account (Microsoft Entra ID)";
+        // 看 SID：混合身份的域名是本地 AD 的短域名，按域名会被报成普通域账户。
+        if (LogonName.IsEntraAccount())
+            return string.Equals(domain, "AzureAD", StringComparison.OrdinalIgnoreCase)
+                ? "Work or school account (Microsoft Entra ID)"
+                : "Work or school account (Microsoft Entra ID, synced from on-premises AD)";
         if (!string.IsNullOrEmpty(domain) &&
             !string.Equals(domain, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
             return "Domain account (Active Directory)";
         return LogonCheck.IsMicrosoftAccount()
             ? "Microsoft account (personal, online)"
             : "Local account";
+    }
+
+    /// <summary>解锁时提交的账户名是哪种写法。只报形式，不出名字。</summary>
+    private static string LogonNameForm()
+    {
+        string name = LogonName.Current();
+        int i = name.IndexOf('\\');
+        if (i < 0) return "user (computer name as domain)";
+        bool upn = name[(i + 1)..].Contains('@');
+        return name[..i].Equals("AzureAD", StringComparison.OrdinalIgnoreCase)
+            ? (upn ? @"AzureAD\UPN" : @"AzureAD\user (no UPN available)")
+            : (upn ? @"DOMAIN\UPN" : @"DOMAIN\user");
     }
 
     private static string Privileges()
@@ -370,13 +398,7 @@ public static class DebugExport
     /// 走密码凭据的解锁方式（immurok 在内）会受影响，排查「触摸了但解不开」先看这一项。
     /// </summary>
     private static string PasswordlessOnly()
-    {
-        using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var key = hklm.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device");
-        return key?.GetValue("DevicePasswordLessBuildVersion") is int v
-            ? (v == 2 ? "on" : "off")
-            : "not available";
-    }
+        => SignInPolicy.HelloOnly() switch { true => "on", false => "off", null => "not available" };
 
     // ---- 蓝牙 ----
 

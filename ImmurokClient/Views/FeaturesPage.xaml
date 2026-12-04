@@ -28,8 +28,12 @@
                         <ui:ToggleSwitch x:Name="UnlockToggle" Click="OnToggle" Tag="unlock"
                                          AutomationProperties.Name="{loc:Tr features.unlock}" />
                     </c:SettingCard.Action>
-                    <TextBlock x:Name="UnlockWarn" Text="{loc:Tr features.unlock.nopassword}"
-                               Style="{StaticResource CaptionCaution}" Margin="38,6,0,0" Visibility="Collapsed" />
+                    <StackPanel Margin="38,0,0,0">
+                        <TextBlock x:Name="UnlockWarn" Text="{loc:Tr features.unlock.nopassword}"
+                                   Style="{StaticResource CaptionCaution}" Margin="0,6,0,0" Visibility="Collapsed" />
+                        <TextBlock x:Name="UnlockEntraWarn" Text="{loc:Tr features.unlock.entra_account}" TextWrapping="Wrap"
+                                   Style="{StaticResource CaptionCaution}" Margin="0,6,0,0" Visibility="Collapsed" />
+                    </StackPanel>
                 </c:SettingCard>
 
                 <!-- 屏幕锁定 -->

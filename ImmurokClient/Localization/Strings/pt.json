@@ -75,6 +75,7 @@
   "features.ssh.hint": "Assina operações SSH/git com as chaves do dispositivo, autorizadas por impressão digital.",
   "features.subtitle": "Ative ou desative cada recurso",
   "features.unlock": "Desbloqueio de tela",
+  "features.unlock.entra_account": "⚠ Esta é uma conta corporativa ou de estudante. Se ela não tem senha e você entra com uma passkey ou um app autenticador, o desbloqueio por impressão digital não funciona aqui. Os outros recursos não são afetados.",
   "features.unlock.hint": "Envia sua senha salva para desbloquear a tela quando a impressão digital corresponder.",
   "features.unlock.nopassword": "⚠ Senha de login não configurada — o recurso ficará inativo. Defina-a em Configurações.",
   "fp.auth": "Impressões de autenticação",

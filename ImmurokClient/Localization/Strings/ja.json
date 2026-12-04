@@ -75,6 +75,7 @@
   "features.ssh.hint": "デバイス上の鍵で SSH/git の操作に署名します（指紋で承認）。",
   "features.subtitle": "各機能を個別に有効／無効にします",
   "features.unlock": "画面のロック解除",
+  "features.unlock.entra_account": "⚠ 職場または学校のアカウントです。パスワードがなく、パスキーや認証アプリでサインインしている場合、指紋でのロック解除は使えません。他の機能には影響しません。",
   "features.unlock.hint": "指紋が一致したとき、保存されたパスワードを送信して画面のロックを解除します。",
   "features.unlock.nopassword": "⚠ ログインパスワードが未設定のため、この機能は動作しません。「設定」ページで設定してください。",
   "fp.auth": "認証指紋",

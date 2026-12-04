@@ -75,6 +75,7 @@
   "features.ssh.hint": "Signe les opérations SSH/git avec les clés de l'appareil, autorisées par empreinte.",
   "features.subtitle": "Activez ou désactivez chaque capacité",
   "features.unlock": "Déverrouillage de l'écran",
+  "features.unlock.entra_account": "⚠ Il s'agit d'un compte professionnel ou scolaire. S'il n'a pas de mot de passe et que vous vous connectez avec une passkey ou une application d'authentification, le déverrouillage par empreinte ne peut pas fonctionner ici. Les autres fonctions ne sont pas concernées.",
   "features.unlock.hint": "Soumet votre mot de passe enregistré pour déverrouiller l'écran lorsque l'empreinte correspond.",
   "features.unlock.nopassword": "⚠ Mot de passe de connexion non configuré — cette fonction reste inactive. Définissez-le dans Réglages.",
   "fp.auth": "Empreintes d'authentification",
