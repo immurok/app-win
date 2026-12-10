@@ -32,6 +32,7 @@ public sealed class CommandHandlers
     private readonly PairingStore _pairing;
     private readonly SecurityStatus _status;
     private readonly ImmurokService.Wsl.WslBridgeServer _wsl;
+    private readonly ImmurokService.Ssh.SshAgentServer _sshAgent;
 
     /// <summary>
     /// 「调用方不可信」日志限流：同一映像 + 同一命令 5 分钟只记一条，期间被压掉的条数附在下一条里。
@@ -44,9 +45,10 @@ public sealed class CommandHandlers
         CredentialStore creds, SshAgentFeature sshFeature, AppSettings settings, FpInjectionSignal injectionSignal,
         OwnerStore owner, CallerPolicy policy,
         ScreenUnlocker unlocker, DataDirSecurity dataDir, PairingStore pairing, SecurityStatus status,
-        ImmurokService.Wsl.WslBridgeServer wsl)
+        ImmurokService.Wsl.WslBridgeServer wsl, ImmurokService.Ssh.SshAgentServer sshAgent)
     {
         _wsl = wsl;
+        _sshAgent = sshAgent;
         _policy = policy;
         _unlocker = unlocker;
         _dataDir = dataDir;
@@ -773,6 +775,7 @@ public sealed class CommandHandlers
                 if (parts.Length < 4 || !byte.TryParse(parts[2], out byte cat) || !byte.TryParse(parts[3], out byte idx))
                     return IpcProtocol.ErrInvalidFormat;
                 bool ok = await _ble.DeleteKeyAsync(cat, idx);
+                if (ok && cat == BleManager.CatSsh) _sshAgent.InvalidateIdentities();
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }
             case IpcProtocol.KeySshPub:
@@ -815,6 +818,8 @@ public sealed class CommandHandlers
                 string name = FromB64(parts[2]);
                 var res = await _ble.SshGenerateAsync(name);
                 if (res is null) return IpcProtocol.Deny;
+                // 新钥匙要进 ssh-agent 的身份列表，否则 ssh 不会拿它去认证（缓存非空时不会自己刷新）。
+                _sshAgent.InvalidateIdentities();
                 return $"{IpcProtocol.Ok}:{B64(BleManager.SshAuthorizedKey(res.Value.PubBe, name))}:{B64(BleManager.SshFingerprint(res.Value.PubBe))}";
             }
             case IpcProtocol.KeyUpdate:
@@ -832,6 +837,7 @@ public sealed class CommandHandlers
                     _                 => BleManager.BuildField(name, 32), // API
                 };
                 bool ok = await _ble.WriteKeyEntryAsync(cat, idx, payload);
+                if (ok && cat == BleManager.CatSsh) _sshAgent.InvalidateIdentities(); // agent 列出的名称跟着变
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }
             default:

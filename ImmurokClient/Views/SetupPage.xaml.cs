@@ -19,7 +19,7 @@ public partial class SetupPage : Page
     public SetupPage()
     {
         InitializeComponent();
-        UserText.Text = Environment.UserName;
+        UserText.Text = LogonName.Display();
         InitLanguages();
         Loaded += async (_, _) =>
         {

@@ -39,6 +39,8 @@ public sealed class SshAgentServer : IAsyncDisposable
 
     // 身份缓存：keyBlob(104B) + 名称 + 设备槽位。
     private volatile List<(byte Idx, string Name, byte[] Blob)> _identities = new();
+    /// <summary>缓存代数：每次作废 +1。刷新只在代数没变时落盘，防止作废前就发出的刷新把旧列表写回来。</summary>
+    private int _identitiesGen;
 
     public bool IsRunning => _acceptLoop is not null;
 
@@ -57,6 +59,7 @@ public sealed class SshAgentServer : IAsyncDisposable
     /// </summary>
     private void OnOwnerChanged()
     {
+        Interlocked.Increment(ref _identitiesGen);
         _identities = new();
         if (_acceptLoop is null) return;
         try
@@ -108,16 +111,34 @@ public sealed class SshAgentServer : IAsyncDisposable
         return _bindState == 1;
     }
 
+    /// <summary>
+    /// 设备上的 SSH 钥匙变了（生成 / 删除 / 改名）：作废身份缓存。agent 在跑就顺手后台重刷；
+    /// 没跑的话缓存留空，下一次 REQUEST_IDENTITIES 会现刷。不作废的话缓存非空就一直不刷，
+    /// 新生成的钥匙不会出现在 ssh 的身份列表里，服务器那边回落到问密码。
+    /// </summary>
+    public void InvalidateIdentities()
+    {
+        Interlocked.Increment(ref _identitiesGen);
+        _identities = new();
+        if (IsRunning) _ = RefreshIdentitiesAsync();
+    }
+
     /// <summary>刷新设备 SSH 身份缓存。</summary>
     public async Task RefreshIdentitiesAsync()
     {
         try
         {
             if (!_ble.IsConnected) return;
+            int gen = Volatile.Read(ref _identitiesGen);
             var keys = await _ble.SshListWithPubAsync();
             var ids = new List<(byte, string, byte[])>();
             foreach (var (idx, name, pubBe) in keys)
                 ids.Add((idx, string.IsNullOrEmpty(name) ? $"immurok-{idx}" : name, BleManager.SshBlob(pubBe)));
+            if (gen != Volatile.Read(ref _identitiesGen))
+            {
+                _log.LogDebug("SSH 身份刷新期间缓存已被作废，丢弃这次结果");
+                return;
+            }
             _identities = ids;
             _log.LogInformation("SSH 身份缓存刷新：{Count} 个", ids.Count);
         }

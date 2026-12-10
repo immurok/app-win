@@ -22,6 +22,20 @@ public static class LogonName
         => LogonNameFormat.Compose(Environment.UserName, Environment.UserDomainName,
             Environment.MachineName, CurrentSid(), UserPrincipalName());
 
+    /// <summary>
+    /// 界面上显示的账户：短名后面带上用户认得的那个名字。微软账户的短名是 Windows 按邮箱前
+    /// 5 个字符自动起的，Entra 账户的短名也不是登录时输的 UPN，用户都会以为是别人的账户
+    /// （2026-12 用户报告）。只给人看，不参与登录。
+    /// </summary>
+    public static string Display()
+    {
+        string user = Environment.UserName;
+        string? alias = IsEntraAccount() ? UserPrincipalName() : LogonCheck.MicrosoftAccountEmail();
+        return string.IsNullOrEmpty(alias) || string.Equals(alias, user, StringComparison.OrdinalIgnoreCase)
+            ? user
+            : $"{user} ({alias})";
+    }
+
     /// <summary>当前用户是不是 Entra ID 账户（含混合身份）。看 SID，不看域名。</summary>
     public static bool IsEntraAccount()
         => LogonNameFormat.IsEntraAccount(CurrentSid(), Environment.UserDomainName);

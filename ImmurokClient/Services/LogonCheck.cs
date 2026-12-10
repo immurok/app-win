@@ -59,16 +59,40 @@ public static class LogonCheck
     }
 
     /// <summary>当前用户是不是关联了微软账户的本机账户（决定拒绝时给哪一段提示）。</summary>
-    public static bool IsMicrosoftAccount()
+    public static bool IsMicrosoftAccount() => ReadInternetIdentity(out _);
+
+    /// <summary>
+    /// 关联的微软账户邮箱，不是微软账户或取不到时返回 null。只给界面显示用：微软账户的本机短名是
+    /// Windows 按邮箱前 5 个字符自动起的，用户平时用邮箱 + PIN 登录从没见过，会以为是别人的账户
+    /// （2026-12 用户报告）。
+    /// </summary>
+    public static string? MicrosoftAccountEmail()
+        => ReadInternetIdentity(out string? email) && !string.IsNullOrEmpty(email) ? email : null;
+
+    private static bool ReadInternetIdentity(out string? principalName)
     {
+        principalName = null;
         IntPtr buf = IntPtr.Zero;
         try
         {
             if (NetUserGetInfo(null, Environment.UserName, 24, out buf) != 0 || buf == IntPtr.Zero) return false;
-            return Marshal.ReadInt32(buf) != 0;   // USER_INFO_24.usri24_internet_identity
+            var info = Marshal.PtrToStructure<UserInfo24>(buf);
+            if (!info.InternetIdentity) return false;
+            principalName = info.InternetPrincipalName;
+            return true;
         }
         catch (Exception) { return false; }
         finally { if (buf != IntPtr.Zero) NetApiBufferFree(buf); }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct UserInfo24
+    {
+        [MarshalAs(UnmanagedType.Bool)] public bool InternetIdentity;
+        public uint Flags;
+        public string? InternetProviderName;
+        public string? InternetPrincipalName;
+        public IntPtr UserSid;
     }
 
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
