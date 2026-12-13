@@ -25,7 +25,7 @@ public partial class EnrollDialog : FluentWindow
     private static string T(string k, params object[] a) => Loc.Instance.T(k, a);
 
     /// <summary>该步要按的位置。</summary>
-    private enum Dir { Center, Left, Right, Up, Down }
+    private enum Dir { Center, Left, Right, Up, Down, UpLeft, DownRight, UpRight, DownLeft }
 
     /// <summary>6 次采集的引导序列：正中 → 左 → 右 → 上 → 下 → 回到正中。</summary>
     private static readonly (string Key, Dir D)[] Steps6 =
@@ -38,7 +38,25 @@ public partial class EnrollDialog : FluentWindow
         ("center_again", Dir.Center),
     };
 
-    /// <summary>采集次数非 6 时的通用轮转序列。</summary>
+    /// <summary>
+    /// 9 次采集的引导序列（固件 1.9.6+）：正中 → 左 → 右 → 上 → 下 → 左上 → 右下 → 右上 → 左下。
+    /// 围着平时落指位置的一圈，不采指腹边缘；固件要求每次与上一次不同，
+    /// 斜向四步按对角交替排，相邻两次离得远。与 macOS 的引导一致。
+    /// </summary>
+    private static readonly (string Key, Dir D)[] Steps9 =
+    {
+        ("center_first", Dir.Center),
+        ("left_first",   Dir.Left),
+        ("right_first",  Dir.Right),
+        ("up",           Dir.Up),
+        ("down",         Dir.Down),
+        ("up_left",      Dir.UpLeft),
+        ("down_right",   Dir.DownRight),
+        ("up_right",     Dir.UpRight),
+        ("down_left",    Dir.DownLeft),
+    };
+
+    /// <summary>采集次数既不是 6 也不是 9 时的通用轮转序列。</summary>
     private static readonly (string Key, Dir D)[] StepsRing =
     {
         ("center_first", Dir.Center),
@@ -203,6 +221,14 @@ public partial class EnrollDialog : FluentWindow
                 HintText.Text = T("msg.enroll.overlap");
                 break;
 
+            case "ImageSmall":
+            case "ImageMessy":
+                // 这一次没采成，进度不动：位置不变，只换提示。
+                SetLiftState(false);
+                ApplyStep(cur, total);
+                HintText.Text = T(ev == "ImageSmall" ? "msg.enroll.image_small" : "msg.enroll.image_messy");
+                break;
+
             case "Waiting":
             default:
                 SetLiftState(false);
@@ -269,7 +295,7 @@ public partial class EnrollDialog : FluentWindow
     /// <summary>按步骤下标摆好：阶段名、位置文案、高亮位移、方向箭头。</summary>
     private void ApplyStep(int index, int total)
     {
-        var seq = total == Steps6.Length ? Steps6 : StepsRing;
+        var seq = total == Steps6.Length ? Steps6 : total == Steps9.Length ? Steps9 : StepsRing;
         var (key, dir) = seq[Math.Clamp(index, 0, seq.Length - 1) % seq.Length];
 
         // 阶段名直接由方向推出：末尾回到正中时也能正确显示，不受序列长度影响。
@@ -278,12 +304,17 @@ public partial class EnrollDialog : FluentWindow
 
         // 高亮圆点平移到该按的位置；箭头绕中心转到对应方位（正中不显示箭头）。
         const double Shift = 38;
+        const double Diag = 27;   // 斜向：两个轴各移这么多，离中心的距离与 Shift 相同
         (double x, double y, double angle, bool arrow) = dir switch
         {
             Dir.Left => (-Shift, 0.0, 270.0, true),
             Dir.Right => (Shift, 0.0, 90.0, true),
             Dir.Up => (0.0, -Shift, 0.0, true),
             Dir.Down => (0.0, Shift, 180.0, true),
+            Dir.UpLeft => (-Diag, -Diag, 315.0, true),
+            Dir.DownRight => (Diag, Diag, 135.0, true),
+            Dir.UpRight => (Diag, -Diag, 45.0, true),
+            Dir.DownLeft => (-Diag, Diag, 225.0, true),
             _ => (0.0, 0.0, 0.0, false),
         };
         HighlightShift.X = x;

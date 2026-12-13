@@ -50,7 +50,8 @@ public static class IpcProtocol
     public const string FeatureOtp    = "otp";
 
     // KEY 子命令（密钥库：cat 0=SSH 1=OTP 2=API）
-    public const string KeyList   = "LIST";    // -> OK:<idx,b64name,b64extra>;...（extra=OTP服务/空）
+    public const string KeyList   = "LIST";    // -> OK:<idx,b64name,b64extra>;...（extra=OTP服务 / SSH指纹 / 空）| ERROR（读不到设备）
+    public const string KeyListProgress = "LISTP"; // 流式：PROGRESS:<已读>:<总数>…，末帧同 LIST（设备摘要命中缓存时无进度帧）
     public const string KeyOtp    = "OTP";     // KEY:OTP:<idx> -> OK:<6位> | DENY
     public const string KeyApi    = "API";     // KEY:API:<idx> -> OK:<b64value> | DENY（含指纹门；只给可信客户端 + owner）
     public const string KeyDelete = "DELETE";  // KEY:DELETE:<cat>:<idx> -> OK | DENY
@@ -66,6 +67,12 @@ public static class IpcProtocol
     public const string FpEnroll = "ENROLL";
     public const string FpDelete = "DELETE";
     public const string FpStatus = "STATUS";
+    /// <summary>
+    /// 指纹识别测试（流式）。FP:DIAG -&gt; 连接保持期间设备处于诊断模式，服务端一路推
+    /// <c>STATE:*</c> / <c>TOUCH:*</c> / <c>LONGPRESS</c> 帧（见 <c>FpDiagFrame</c>）；客户端关闭连接即结束并退出诊断模式。
+    /// 被拒时只回一帧 <c>ERROR:*</c> / <c>DENY:*</c>。只给可信客户端 + owner。
+    /// </summary>
+    public const string FpDiag   = "DIAG";
 
     // PASS 子命令
     public const string PassStatus = "STATUS"; // -> OK:CONFIGURED | OK:NOTSET

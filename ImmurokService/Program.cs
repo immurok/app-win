@@ -104,6 +104,7 @@ builder.Services.AddSingleton<ImmurokService.Ssh.IWindowsServiceControl>(new Imm
 builder.Services.AddSingleton<ImmurokService.Ssh.ISystemSshAgentPrevStore>(sp => sp.GetRequiredService<AppSettings>());
 builder.Services.AddSingleton<ImmurokService.Ssh.SystemSshAgent>();
 builder.Services.AddSingleton<ImmurokService.Ssh.SshAgentFeature>();
+builder.Services.AddSingleton<KeyListCache>();
 builder.Services.AddSingleton<KeyQueries>();
 // WSL2 支持：Hyper-V socket 上的桥服务端（sudo 的 PAM / imk / ssh-agent 经 WSL 内的桥转过来）。
 builder.Services.AddSingleton<ImmurokService.Wsl.WslTokenStore>();

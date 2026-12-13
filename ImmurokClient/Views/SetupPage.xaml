@@ -48,7 +48,9 @@
                 <c:SettingCard Icon="Key24" Title="{loc:Tr setup.pass.label}"
                                Description="{loc:Tr setup.pass.desc}" Margin="0,0,0,4">
                     <StackPanel x:Name="PassCardPanel" Margin="38,10,0,0">
-                        <!-- 状态 + 操作：已配置时悬停显示清除；未配置时始终显示设置。
+                        <!-- 状态 + 操作：已配置时始终显示「更改」，悬停再显示清除；未配置时始终显示设置。
+                             「更改」不能也藏在悬停里：存错了密码（常见是存成 PIN）的用户找不到重设入口
+                             （2026-12 用户报告，0.7.5）。
                              整行套一层 Background="Transparent" 的 Border 当悬停区：
                              StackPanel 默认 Background=null 不参与命中测试，鼠标走到
                              文字与按钮之间的空隙时会「悬空」，IsMouseOver 变 false，
@@ -58,6 +60,9 @@
                             <StackPanel Orientation="Horizontal">
                                 <TextBlock x:Name="PassStateText" Text="{loc:Tr status.querying}"
                                            Style="{StaticResource BodyStrong}" VerticalAlignment="Center" />
+                                <ui:Button x:Name="ChangeBtn" Content="{loc:Tr setup.pass.change}" Icon="{ui:SymbolIcon Key24}"
+                                           Appearance="Secondary" Click="OnSetClick" Margin="12,0,0,0"
+                                           VerticalAlignment="Center" Visibility="Collapsed" />
                                 <ui:Button x:Name="ClearBtn" Content="{loc:Tr common.clear}" Icon="{ui:SymbolIcon Delete24}"
                                            Appearance="Secondary" Click="OnClearClick" Margin="12,0,0,0"
                                            VerticalAlignment="Center" Visibility="Collapsed" Opacity="0" IsHitTestVisible="False" />

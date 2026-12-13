@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using ImmurokCommon.Ble;
+using ImmurokCommon.Diagnostics;
 using ImmurokCommon.Models;
 using ImmurokService.Security;
 using Microsoft.Extensions.Logging;
@@ -54,6 +55,13 @@ public sealed partial class BleManager : IAsyncDisposable
 
     // 命令串行化：确保同一时刻只有一条命令在途（对齐 macOS commandInFlight）。
     private readonly SemaphoreSlim _cmdGate = new(1, 1);
+
+    // 结果缓冲区串行化：KEY_GETPUB / KEY_GENERATE / KEY_SIGN 先把结果放进固件里唯一的一块结果缓冲区，
+    // 再用若干条 KEY_RESULT 分块读出。_cmdGate 只保证单条命令不交错，管不到这「一组」命令——
+    // 2026-12-13 实测：生成 SSH 钥匙后 agent 在后台重读身份，同时 Keys 页整批重读列表，两边的
+    // GETPUB / RESULT 交错，列表缓存记下的 29 个指纹是两把钥匙拼出来的、对不上任何一把。
+    // 签名同理（别处读公钥会覆盖签名结果），所以三处整段持有这把锁。
+    private readonly SemaphoreSlim _resultGate = new(1, 1);
     private TaskCompletionSource<byte[]?>? _pendingResponse;
     private ImmurokCommand _pendingCommandCode; // 在途命令码（用于「首个进度帧兼作 ENROLL_START ack」）
     private readonly object _pendingLock = new();
@@ -170,6 +178,16 @@ public sealed partial class BleManager : IAsyncDisposable
     /// 无论指纹是否匹配都会触发，由消费方决定忽略还是执行（见 Worker.OnLockRequested）。
     /// </summary>
     public event Action? LockRequested;
+
+    // 指纹诊断模式（FP:DIAG 流开着、且设备已确认）。此时 0x24 帧读作触摸上报，0x23 长按只转给
+    // 测试窗口、不锁屏。只在模式开着时认 0x24，免得 8 字节的命令回包被误读。
+    private volatile bool _fpDiagActive;
+
+    /// <summary>诊断模式下的一次触摸结局（0x24）。</summary>
+    public event Action<FpDiagEvent>? FpDiagTouch;
+
+    /// <summary>诊断模式下的长按（0x23）：只显示，不触发 <see cref="LockRequested"/>。</summary>
+    public event Action? FpDiagLongPress;
 
     /// <summary>指纹录入进度事件（0x11）。参数：事件、当前次数 current、总次数 total。</summary>
     public event Action<FpEnrollEvent, int, int>? EnrollProgress;
@@ -931,6 +949,7 @@ public sealed partial class BleManager : IAsyncDisposable
         _fpGateFails = 0;
         _rspTimeouts = 0;
         _gateBudget.Reset();
+        _fpDiagActive = false; // 设备断开即忘掉诊断模式；FP:DIAG 流会在重连后重新打开
 
         if (was) ConnectionChanged?.Invoke(false);
 
@@ -943,6 +962,22 @@ public sealed partial class BleManager : IAsyncDisposable
     }
 
     // ============ 命令发送 ============
+
+    /// <summary>
+    /// 开关设备的指纹诊断模式。开着的时候要每 20 秒左右重发一次续期。
+    /// 设备接受返回 true；旧固件不认这条命令、或命令超时返回 false。
+    /// </summary>
+    public async Task<bool> SetFpDiagAsync(bool on)
+    {
+        // 关的时候先停收，开的时候等设备确认再收。
+        if (!on) _fpDiagActive = false;
+        if (!_connected) return false;
+        byte[]? r = await SendCommandAsync(ImmurokCommand.FpDiag, new[] { (byte)(on ? 1 : 0) }, timeoutMs: 4000)
+            .ConfigureAwait(false);
+        bool ok = r is { Length: 1 } && r[0] == (byte)ImmurokStatus.Ok;
+        if (on) _fpDiagActive = ok;
+        return ok;
+    }
 
     /// <summary>
     /// 发送命令并等待响应。封包 <c>[cmd][len][payload]</c>。同一时刻只允许一条命令在途。
@@ -1075,6 +1110,23 @@ public sealed partial class BleManager : IAsyncDisposable
         Volatile.Write(ref _lastRxTick, Environment.TickCount64);
 
         // 异步事件优先分发；否则视为在途命令响应。
+        if (_fpDiagActive)
+        {
+            if (FpDiagEvent.TryParse(data, out FpDiagEvent diag))
+            {
+                _log.LogInformation("指纹诊断：outcome={Outcome} ack=0x{Ack:X2} slot={Slot} score={Score} ms={Ms}",
+                    (byte)diag.Outcome, diag.Ack, diag.Slot, diag.Score, diag.ElapsedMs);
+                FpDiagTouch?.Invoke(diag);
+                return;
+            }
+            if (data[0] == NotifyOpcode.FpMatchEvent)
+            {
+                _log.LogInformation("指纹诊断：长按（不锁屏）");
+                FpDiagLongPress?.Invoke();
+                return;
+            }
+        }
+
         switch (data[0])
         {
             case NotifyOpcode.SignedFpMatch when data.Length == 11:
@@ -1360,6 +1412,8 @@ public sealed partial class BleManager : IAsyncDisposable
             0x03 => FpEnrollEvent.LiftFinger,
             0x04 => FpEnrollEvent.Complete,
             0x06 => FpEnrollEvent.Overlap,
+            0x07 => FpEnrollEvent.ImageSmall,
+            0x08 => FpEnrollEvent.ImageMessy,
             0xFD or 0xFE or 0xFF => FpEnrollEvent.Failed,
             _ => (current == total && total > 0) ? FpEnrollEvent.Complete : FpEnrollEvent.Waiting,
         };
@@ -1834,6 +1888,19 @@ public sealed partial class BleManager : IAsyncDisposable
     private static int NameLen(byte cat) => cat switch { CatSsh => 16, CatOtp => 30, _ => 32 };
 
     /// <summary>某类密钥条目数（KEY_COUNT）。响应 [OK][count][checksum:4B]。</summary>
+    /// <summary>各类密钥的容量上限（与固件 / macOS 一致），用来识别错位的 KEY_COUNT 应答。</summary>
+    private static int MaxEntries(byte cat) => cat switch { CatSsh => 32, CatOtp => 128, _ => 50 };
+
+    /// <summary>
+    /// 某类密钥的条目数 + 校验和（同一条 KEY_COUNT）。超时 / 断开 / 应答错位返回 null，
+    /// 调用方不要把它当成 0 条。
+    /// </summary>
+    public async Task<KeyDigest?> GetKeyDigestAsync(byte cat)
+    {
+        byte[]? r = await SendCommandAsync(ImmurokCommand.KeyCount, new[] { cat });
+        return r is null ? null : KeyDigest.Parse(r, MaxEntries(cat));
+    }
+
     public async Task<int> GetKeyCountAsync(byte cat)
     {
         byte[]? r = await SendCommandAsync(ImmurokCommand.KeyCount, new[] { cat });
@@ -1996,11 +2063,16 @@ public sealed partial class BleManager : IAsyncDisposable
     /// <summary>取 SSH 公钥（64B 大端 x||y）。KEY_GETPUB 后读结果缓冲区。</summary>
     public async Task<byte[]?> SshGetPubAsync(byte idx)
     {
-        byte[]? r = await SendCommandAsync(ImmurokCommand.KeyGetPub, new[] { (byte)0, idx });
-        if (r is not { Length: >= 1 } || r[0] != (byte)ImmurokStatus.Ok) return null;
-        byte[]? le = await ReadResultBufferAsync();
-        if (le is not { Length: 64 }) return null;
-        return ToBigEndian64(le);
+        await _resultGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            byte[]? r = await SendCommandAsync(ImmurokCommand.KeyGetPub, new[] { (byte)0, idx });
+            if (r is not { Length: >= 1 } || r[0] != (byte)ImmurokStatus.Ok) return null;
+            byte[]? le = await ReadResultBufferAsync();
+            if (le is not { Length: 64 }) return null;
+            return ToBigEndian64(le);
+        }
+        finally { _resultGate.Release(); }
     }
 
     /// <summary>SSH 公钥的 OpenSSH 指纹：SHA256:&lt;base64 无填充&gt;。输入 64B 大端 x||y。</summary>
@@ -2082,6 +2154,13 @@ public sealed partial class BleManager : IAsyncDisposable
     /// <summary>片上生成 SSH（ECDSA P-256）密钥（KEY_GENERATE，指纹门）。返回 (idx, 64B 大端公钥)。</summary>
     public async Task<(byte Idx, byte[] PubBe)?> SshGenerateAsync(string name)
     {
+        await _resultGate.WaitAsync().ConfigureAwait(false);
+        try { return await SshGenerateCoreAsync(name).ConfigureAwait(false); }
+        finally { _resultGate.Release(); }
+    }
+
+    private async Task<(byte Idx, byte[] PubBe)?> SshGenerateCoreAsync(string name)
+    {
         byte[] payload = new byte[17];
         payload[0] = CatSsh;
         byte[] nb = System.Text.Encoding.UTF8.GetBytes(name);
@@ -2114,6 +2193,13 @@ public sealed partial class BleManager : IAsyncDisposable
     /// 失败时 Sig 为 null，Failure 给出原因（终端提示用）。
     /// </summary>
     public async Task<(byte[]? Sig, SignFailure Failure)> SshSignAsync(byte idx, byte[] hash32)
+    {
+        await _resultGate.WaitAsync().ConfigureAwait(false);
+        try { return await SshSignCoreAsync(idx, hash32).ConfigureAwait(false); }
+        finally { _resultGate.Release(); }
+    }
+
+    private async Task<(byte[]? Sig, SignFailure Failure)> SshSignCoreAsync(byte idx, byte[] hash32)
     {
         if (hash32.Length != 32) return (null, SignFailure.Error);
         if (!_connected) return (null, SignFailure.Disconnected);
@@ -2155,10 +2241,11 @@ public sealed partial class BleManager : IAsyncDisposable
         => _lastGateFailure == SignFailure.None ? fallback : _lastGateFailure;
 
     /// <summary>列出全部 SSH 密钥（含 64B 大端公钥），供 SSH agent 构建身份列表。</summary>
-    public async Task<List<(byte Idx, string Name, byte[] PubBe)>> SshListWithPubAsync()
+    /// <param name="knownCount">调用方已经读过数量时传进来，省一条 KEY_COUNT。</param>
+    public async Task<List<(byte Idx, string Name, byte[] PubBe)>> SshListWithPubAsync(int? knownCount = null)
     {
         var list = new List<(byte, string, byte[])>();
-        int count = await GetKeyCountAsync(CatSsh);
+        int count = knownCount ?? await GetKeyCountAsync(CatSsh);
         for (byte i = 0; i < count; i++)
         {
             string name = await ReadKeyNameAsync(CatSsh, i) ?? "";
@@ -2172,6 +2259,15 @@ public sealed partial class BleManager : IAsyncDisposable
     public static byte[] SshBlob(byte[] pubBe64) => BuildSshBlob(pubBe64);
 
     /// <summary>零填充定长字段。</summary>
+    /// <summary>
+    /// 名字写进 size 字节的定长字段后、再按读取路径（截到首个 NUL、UTF-8 解码）读回来的样子。
+    /// 写入后就地补丁本地列表缓存时用：缓存里存的必须和重读设备得到的一字不差（超长名字会被截断）。
+    /// </summary>
+    public static string FieldText(string value, int size) => CStr(BuildField(value, size), 0, size);
+
+    /// <summary>名字字段长度（KEY_READ 读名字的长度，与写入时的字段一致）。</summary>
+    public static int NameFieldLen(byte cat) => NameLen(cat);
+
     public static byte[] BuildField(string value, int size)
     {
         byte[] f = new byte[size];

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
 using ImmurokCommon.Ble;
+using ImmurokCommon.Diagnostics;
 using ImmurokCommon.Models;
 using ImmurokCommon.Protocol;
 using ImmurokService.Ble;
@@ -33,6 +34,7 @@ public sealed class CommandHandlers
     private readonly SecurityStatus _status;
     private readonly ImmurokService.Wsl.WslBridgeServer _wsl;
     private readonly ImmurokService.Ssh.SshAgentServer _sshAgent;
+    private readonly KeyListCache _keyList;
 
     /// <summary>
     /// 「调用方不可信」日志限流：同一映像 + 同一命令 5 分钟只记一条，期间被压掉的条数附在下一条里。
@@ -45,8 +47,9 @@ public sealed class CommandHandlers
         CredentialStore creds, SshAgentFeature sshFeature, AppSettings settings, FpInjectionSignal injectionSignal,
         OwnerStore owner, CallerPolicy policy,
         ScreenUnlocker unlocker, DataDirSecurity dataDir, PairingStore pairing, SecurityStatus status,
-        ImmurokService.Wsl.WslBridgeServer wsl, ImmurokService.Ssh.SshAgentServer sshAgent)
+        ImmurokService.Wsl.WslBridgeServer wsl, ImmurokService.Ssh.SshAgentServer sshAgent, KeyListCache keyList)
     {
+        _keyList = keyList;
         _wsl = wsl;
         _sshAgent = sshAgent;
         _policy = policy;
@@ -70,7 +73,7 @@ public sealed class CommandHandlers
     private static readonly HashSet<string> ReadOnlyCommands = new(StringComparer.Ordinal)
     {
         "STATUS", "INFO", "CONNPARAMS", "SECURITY:STATUS", "FEATURE:GET", "PASS:STATUS", "PAIR:STATUS", "SLOT:STATUS",
-        "FP:LIST", "FP:SLOTS", "FP:STATUS", "KEY:LIST", "KEY:SSHPUB", "OTA:INFO", "OTA:VERSION", "SSHAGENT:STATUS", "WSL:STATUS",
+        "FP:LIST", "FP:SLOTS", "FP:STATUS", "KEY:LIST", "KEY:LISTP", "KEY:SSHPUB", "OTA:INFO", "OTA:VERSION", "SSHAGENT:STATUS", "WSL:STATUS",
     };
 
     /// <summary>靠设备指纹门（+ GateBudget）而不靠身份：本来就是给 imk 用的。</summary>
@@ -581,6 +584,103 @@ public sealed class CommandHandlers
         await writeFrame(terminal);
     }
 
+    /// <summary>续期间隔。设备侧 60 秒不续期自动退出诊断模式。</summary>
+    private static readonly TimeSpan FpDiagRenew = TimeSpan.FromSeconds(20);
+    /// <summary>还没开起来时（命令超时、设备正忙着别的门）的重试间隔。</summary>
+    private static readonly TimeSpan FpDiagRetry = TimeSpan.FromSeconds(5);
+    private int _fpDiagViewers;
+
+    /// <summary>
+    /// 指纹识别测试流（FP:DIAG）：连接保持期间让设备处于诊断模式，把每次触摸的结局转给客户端。
+    /// 模式跟连接绑在一起而不是一对开 / 关请求：客户端崩了也会关掉。
+    /// <paramref name="readFrame"/> 读客户端的下一帧；它一返回（对端关闭，或发来任何一帧）流就结束。
+    /// </summary>
+    public async Task HandleFpDiagStreamAsync(CallerIdentity? caller, Func<string, Task> writeFrame,
+        Func<Task<string?>> readFrame, CancellationToken ct)
+    {
+        // 诊断期间触摸不解锁、长按不锁屏，只能由坐在电脑前的那位打开。
+        if (DenyIfNotOwner(caller, "FP:DIAG", out string notOwner))
+        {
+            await writeFrame(notOwner);
+            return;
+        }
+
+        var channel = Channel.CreateUnbounded<string>();
+        void OnTouch(FpDiagEvent e) => channel.Writer.TryWrite(FpDiagFrame.Touch(e));
+        void OnLongPress() => channel.Writer.TryWrite(FpDiagFrame.LongPress);
+
+        _ble.FpDiagTouch += OnTouch;
+        _ble.FpDiagLongPress += OnLongPress;
+        Interlocked.Increment(ref _fpDiagViewers);
+        _log.LogInformation("指纹识别测试：开始");
+        try
+        {
+            Task<string?> gone = readFrame();
+            Task<bool>? ready = null;
+            FpDiagState? state = null;
+            long lastTry = 0;
+            bool tried = false;
+
+            while (!ct.IsCancellationRequested)
+            {
+                FpDiagState? next = state;
+                if (!_ble.IsConnected)
+                {
+                    tried = false; // 链路回来后立刻重新打开
+                    next = FpDiagState.Disconnected;
+                }
+                else
+                {
+                    TimeSpan pace = state == FpDiagState.Running ? FpDiagRenew : FpDiagRetry;
+                    if (!tried || Environment.TickCount64 - lastTry >= (long)pace.TotalMilliseconds)
+                    {
+                        tried = true;
+                        lastTry = Environment.TickCount64;
+                        if (await _ble.SetFpDiagAsync(true).ConfigureAwait(false))
+                            next = FpDiagState.Running;
+                        else if (!_ble.IsConnected)
+                            next = FpDiagState.Disconnected;
+                        // 已经跑起来之后的一次续期失败多半是命令超时，不当成「固件不支持」。
+                        else if (state != FpDiagState.Running)
+                            next = FpDiagState.Unsupported;
+                    }
+                }
+                if (next != state && next is { } s)
+                {
+                    state = next;
+                    await writeFrame(FpDiagFrame.State(s));
+                }
+
+                ready ??= channel.Reader.WaitToReadAsync(ct).AsTask();
+                Task done = await Task.WhenAny(gone, ready, Task.Delay(1000, ct)).ConfigureAwait(false);
+                if (done == gone) break;
+                if (ready.IsCompleted)
+                {
+                    ready = null;
+                    while (channel.Reader.TryRead(out string? frame)) await writeFrame(frame);
+                }
+            }
+        }
+        catch (OperationCanceledException) { /* 服务停止 */ }
+        catch (Exception ex)
+        {
+            // 对端关闭时写帧会抛，属正常收场。
+            _log.LogDebug(ex, "指纹识别测试流结束");
+        }
+        finally
+        {
+            _ble.FpDiagTouch -= OnTouch;
+            _ble.FpDiagLongPress -= OnLongPress;
+            // 最后一个窗口关掉才退出诊断模式。
+            if (Interlocked.Decrement(ref _fpDiagViewers) == 0)
+            {
+                try { await _ble.SetFpDiagAsync(false).ConfigureAwait(false); }
+                catch (Exception ex) { _log.LogDebug(ex, "关闭指纹诊断模式失败（设备 60 秒内自行退出）"); }
+            }
+            _log.LogInformation("指纹识别测试：结束");
+        }
+    }
+
     /// <summary>
     /// 流式指纹录入：一路把设备的 0x11 进度事件推给客户端，最后一帧为终态。
     /// 帧格式：<c>PROGRESS:&lt;Event&gt;:&lt;current&gt;:&lt;total&gt;</c>；终态 <c>OK:COMPLETE</c> / <c>ERROR:*</c>。
@@ -711,6 +811,51 @@ public sealed class CommandHandlers
         }
     }
 
+    /// <summary>KEY:LIST 的回包：OK:&lt;idx,b64name,b64extra&gt;;…；读不到设备回 ERROR（不冒充「没有条目」）。</summary>
+    private static string FormatKeyList(IReadOnlyList<KeyListEntry>? entries)
+        => entries is null
+            ? IpcProtocol.Error
+            : $"{IpcProtocol.Ok}:{string.Join(";", entries.Select(e => $"{e.Index},{B64(e.Name)},{(e.Extra.Length > 0 ? B64(e.Extra) : "")}"))}";
+
+    /// <summary>
+    /// 带进度的列表（流式，托盘 Keys 页用）：KEY:LISTP:&lt;cat&gt; → 若干 PROGRESS:&lt;已读&gt;:&lt;总数&gt;，
+    /// 末帧与 KEY:LIST 相同。命中缓存时没有进度帧，直接末帧。
+    /// </summary>
+    public async Task HandleKeyListStreamAsync(string request, CallerIdentity? caller, Func<string, Task> writeFrame,
+        CancellationToken ct)
+    {
+        string[] parts = request.Split(IpcProtocol.Sep);
+        if (parts.Length < 3 || !byte.TryParse(parts[2], out byte cat) || cat > BleManager.CatApi)
+        {
+            await writeFrame(IpcProtocol.ErrInvalidFormat);
+            return;
+        }
+        if (DenyIfNotOwner(caller, "KEY:LISTP", out string deny)) { await writeFrame(deny); return; }
+        if (!_ble.IsConnected) { await writeFrame(IpcProtocol.ErrNotConnected); return; }
+
+        // 进度回调在读设备的循环里同步触发；帧经 channel 交给这边按序写，读设备不等管道。
+        var channel = System.Threading.Channels.Channel.CreateUnbounded<string>(
+            new System.Threading.Channels.UnboundedChannelOptions { SingleReader = true });
+        var read = Task.Run(async () =>
+        {
+            try
+            {
+                var entries = await _keyList.GetAsync(cat,
+                    (done, total) => channel.Writer.TryWrite($"PROGRESS:{done}:{total}"), ct);
+                channel.Writer.TryWrite(FormatKeyList(entries));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                _log.LogWarning(ex, "读取密钥列表失败");
+                channel.Writer.TryWrite(IpcProtocol.Error);
+            }
+            finally { channel.Writer.TryComplete(); }
+        }, CancellationToken.None);
+        await foreach (string frame in channel.Reader.ReadAllAsync(ct)) await writeFrame(frame);
+        await read;
+    }
+
     /// <summary>密钥库：SSH / OTP / API 列表、TOTP 取码、删除、SSH 公钥导出。</summary>
     private async Task<string> HandleKeyAsync(string[] parts, CallerIdentity? caller)
     {
@@ -721,28 +866,11 @@ public sealed class CommandHandlers
         {
             case IpcProtocol.KeyList:
             {
-                if (parts.Length < 3 || !byte.TryParse(parts[2], out byte cat))
+                if (parts.Length < 3 || !byte.TryParse(parts[2], out byte cat) || cat > BleManager.CatApi)
                     return IpcProtocol.ErrInvalidFormat;
                 // 列表也只给 owner（2026-09-06 用户决定）：值拿不到，名字也没必要给另一个账号看。
                 if (DenyIfNotOwner(caller, "KEY:LIST", out string deny)) return deny;
-                int count = await _ble.GetKeyCountAsync(cat);
-                var entries = new List<string>();
-                for (byte i = 0; i < count; i++)
-                {
-                    if (cat == BleManager.CatOtp)
-                    {
-                        var ns = await _ble.ReadOtpNameServiceAsync(i);
-                        if (ns is null) continue;
-                        entries.Add($"{i},{B64(ns.Value.Name)},{B64(ns.Value.Service)}");
-                    }
-                    else
-                    {
-                        string? name = await _ble.ReadKeyNameAsync(cat, i);
-                        if (name is null) continue;
-                        entries.Add($"{i},{B64(name)},");
-                    }
-                }
-                return $"{IpcProtocol.Ok}:{string.Join(";", entries)}";
+                return FormatKeyList(await _keyList.GetAsync(cat));
             }
             case IpcProtocol.KeyOtp:
             {
@@ -774,7 +902,9 @@ public sealed class CommandHandlers
             {
                 if (parts.Length < 4 || !byte.TryParse(parts[2], out byte cat) || !byte.TryParse(parts[3], out byte idx))
                     return IpcProtocol.ErrInvalidFormat;
+                bool fresh = await _keyList.IsFreshAsync(cat);
                 bool ok = await _ble.DeleteKeyAsync(cat, idx);
+                if (ok) await _keyList.ApplyAsync(cat, fresh, new KeyListChange.Deleted(idx));
                 if (ok && cat == BleManager.CatSsh) _sshAgent.InvalidateIdentities();
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }
@@ -798,7 +928,11 @@ public sealed class CommandHandlers
                 byte[] secretField = new byte[32];
                 Array.Copy(secret, 0, secretField, 0, Math.Min(32, secret.Length));
                 byte[] blob = Concat(BleManager.BuildField(name, 30), BleManager.BuildField(service, 30), secretField);
+                bool fresh = await _keyList.IsFreshAsync(BleManager.CatOtp);
                 bool ok = await _ble.WriteKeyEntryAsync(BleManager.CatOtp, 0xFF, blob);
+                if (ok)
+                    await _keyList.ApplyAsync(BleManager.CatOtp, fresh, new KeyListChange.Added(
+                        BleManager.FieldText(name, 30), BleManager.FieldText(service, 30)));
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }
             case IpcProtocol.KeyAddApi:
@@ -808,7 +942,10 @@ public sealed class CommandHandlers
                 string name = FromB64(parts[2]);
                 string value = FromB64(parts[3]);
                 byte[] blob = Concat(BleManager.BuildField(name, 32), BleManager.BuildField(value, 128));
+                bool fresh = await _keyList.IsFreshAsync(BleManager.CatApi);
                 bool ok = await _ble.WriteKeyEntryAsync(BleManager.CatApi, 0xFF, blob);
+                if (ok)
+                    await _keyList.ApplyAsync(BleManager.CatApi, fresh, new KeyListChange.Added(BleManager.FieldText(name, 32), ""));
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }
             case IpcProtocol.KeySshGen:
@@ -816,8 +953,11 @@ public sealed class CommandHandlers
                 // KEY:SSHGEN:<b64name>
                 if (parts.Length < 3) return IpcProtocol.ErrInvalidFormat;
                 string name = FromB64(parts[2]);
+                bool fresh = await _keyList.IsFreshAsync(BleManager.CatSsh);
                 var res = await _ble.SshGenerateAsync(name);
                 if (res is null) return IpcProtocol.Deny;
+                await _keyList.ApplyAsync(BleManager.CatSsh, fresh, new KeyListChange.Added(
+                    BleManager.FieldText(name, 16), BleManager.SshFingerprint(res.Value.PubBe), res.Value.Idx));
                 // 新钥匙要进 ssh-agent 的身份列表，否则 ssh 不会拿它去认证（缓存非空时不会自己刷新）。
                 _sshAgent.InvalidateIdentities();
                 return $"{IpcProtocol.Ok}:{B64(BleManager.SshAuthorizedKey(res.Value.PubBe, name))}:{B64(BleManager.SshFingerprint(res.Value.PubBe))}";
@@ -836,7 +976,14 @@ public sealed class CommandHandlers
                     BleManager.CatOtp => Concat(BleManager.BuildField(name, 30), BleManager.BuildField(service, 30)),
                     _                 => BleManager.BuildField(name, 32), // API
                 };
+                bool fresh = await _keyList.IsFreshAsync(cat);
                 bool ok = await _ble.WriteKeyEntryAsync(cat, idx, payload);
+                if (ok)
+                {
+                    int len = BleManager.NameFieldLen(cat);
+                    await _keyList.ApplyAsync(cat, fresh, new KeyListChange.Renamed(idx, BleManager.FieldText(name, len),
+                        cat == BleManager.CatOtp ? BleManager.FieldText(service, 30) : null));
+                }
                 if (ok && cat == BleManager.CatSsh) _sshAgent.InvalidateIdentities(); // agent 列出的名称跟着变
                 return ok ? IpcProtocol.Ok : IpcProtocol.Deny;
             }

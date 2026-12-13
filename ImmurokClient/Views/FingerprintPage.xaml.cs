@@ -208,5 +208,34 @@ public partial class FingerprintPage : Page
         }
     }
 
+    // ---- 识别测试 ----
+
+    private async void OnTestClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy) return;
+        if (!await PairingGuard.EnsurePairedAsync(Window.GetWindow(this))) return;
+        _busy = true;
+        try
+        {
+            // INFO -> OK:<paired>:<battery>:<fw>:<fpcount>。诊断模式要固件 1.9.5+，旧固件不认这条命令。
+            string? info = await AppServices.Pipe.InfoAsync();
+            if (info is null) { StatusText.Text = T("common.no_service_resp"); return; }
+            string[] p = info.Split(IpcProtocol.Sep);
+            if (!info.StartsWith(IpcProtocol.Ok) || p.Length < 4)
+            {
+                StatusText.Text = info.Contains("NOT_CONNECTED") ? T("common.dev_disconnected") : T("common.read_fail", info);
+                return;
+            }
+            if (!ImmurokCommon.Diagnostics.FpDiagLog.SupportedBy(p[3]))
+            {
+                MessageDialog.Inform(Window.GetWindow(this), T("diag.title"), T("diag.unsupported"), MessageKind.Info);
+                return;
+            }
+            StatusText.Text = "";
+            FpDiagDialog.Show(Window.GetWindow(this), p[3]);
+        }
+        finally { _busy = false; }
+    }
+
     private async void OnRefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
 }

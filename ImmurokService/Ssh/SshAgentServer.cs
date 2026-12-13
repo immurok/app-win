@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
+using ImmurokCommon.Ble;
 using ImmurokService.Ble;
 using ImmurokService.Ipc;
 using ImmurokService.Security;
@@ -41,6 +42,12 @@ public sealed class SshAgentServer : IAsyncDisposable
     private volatile List<(byte Idx, string Name, byte[] Blob)> _identities = new();
     /// <summary>缓存代数：每次作废 +1。刷新只在代数没变时落盘，防止作废前就发出的刷新把旧列表写回来。</summary>
     private int _identitiesGen;
+    /// <summary>
+    /// <see cref="_identities"/> 对应的设备摘要（KEY_COUNT 的数量 + 校验和）。重连后先比它，一致就不重读。
+    /// 默认值（0 条、校验和 0）= 没有可用的摘要。
+    /// </summary>
+    private KeyDigest _identitiesDigest;
+    private readonly object _identitiesLock = new();
 
     public bool IsRunning => _acceptLoop is not null;
 
@@ -59,8 +66,7 @@ public sealed class SshAgentServer : IAsyncDisposable
     /// </summary>
     private void OnOwnerChanged()
     {
-        Interlocked.Increment(ref _identitiesGen);
-        _identities = new();
+        ClearIdentities();
         if (_acceptLoop is null) return;
         try
         {
@@ -118,19 +124,49 @@ public sealed class SshAgentServer : IAsyncDisposable
     /// </summary>
     public void InvalidateIdentities()
     {
-        Interlocked.Increment(ref _identitiesGen);
-        _identities = new();
+        ClearIdentities();
         if (IsRunning) _ = RefreshIdentitiesAsync();
     }
 
-    /// <summary>刷新设备 SSH 身份缓存。</summary>
+    private void ClearIdentities()
+    {
+        lock (_identitiesLock)
+        {
+            Interlocked.Increment(ref _identitiesGen);
+            _identities = new();
+            _identitiesDigest = default;
+        }
+    }
+
+    /// <summary>
+    /// 刷新设备 SSH 身份缓存。先用一条 KEY_COUNT 取数量 + 校验和，和缓存记的一致就不重读
+    /// （对齐 macOS SSHKeyCache.sync）。以前每次连上都逐把重读名字和公钥：每条命令设备亮一次黄灯，
+    /// 睡眠恢复 / 重连后链路已是 60 ms / latency 20，一个来回约 1.3 s，用户看到黄灯自己闪十来秒。
+    /// </summary>
     public async Task RefreshIdentitiesAsync()
     {
         try
         {
             if (!_ble.IsConnected) return;
             int gen = Volatile.Read(ref _identitiesGen);
-            var keys = await _ble.SshListWithPubAsync();
+
+            KeyDigest? now = await _ble.GetKeyDigestAsync(BleManager.CatSsh);
+            if (now is not { } digest)
+            {
+                // 超时 / 断开 / 应答错位：这次没读到，不是「设备里没有钥匙」，别把缓存清成空的。
+                _log.LogDebug("读不到 SSH 钥匙数量，保留现有身份缓存");
+                return;
+            }
+            bool hit;
+            lock (_identitiesLock)
+                hit = gen == _identitiesGen && _identities.Count == digest.Count && digest.Matches(_identitiesDigest);
+            if (hit)
+            {
+                _log.LogInformation("SSH 身份缓存命中（{Count} 个，校验和 0x{Checksum:x8}），不重读", digest.Count, digest.Checksum);
+                return;
+            }
+
+            var keys = await _ble.SshListWithPubAsync(digest.Count);
             var ids = new List<(byte, string, byte[])>();
             foreach (var (idx, name, pubBe) in keys)
                 ids.Add((idx, string.IsNullOrEmpty(name) ? $"immurok-{idx}" : name, BleManager.SshBlob(pubBe)));
@@ -139,7 +175,13 @@ public sealed class SshAgentServer : IAsyncDisposable
                 _log.LogDebug("SSH 身份刷新期间缓存已被作废，丢弃这次结果");
                 return;
             }
-            _identities = ids;
+            lock (_identitiesLock)
+            {
+                if (gen != _identitiesGen) return;
+                _identities = ids;
+                // 有钥匙没读全（公钥读失败）时不记摘要，下次照旧整批读。
+                _identitiesDigest = ids.Count == digest.Count ? digest : default;
+            }
             _log.LogInformation("SSH 身份缓存刷新：{Count} 个", ids.Count);
         }
         catch (Exception ex) { _log.LogWarning(ex, "刷新 SSH 身份失败"); }

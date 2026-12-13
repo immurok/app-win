@@ -9,11 +9,11 @@
       Title="{loc:Tr nav.keys}">
     <!--
         页面结构：页头（标题 + 命令）→ 结果条 → 三类密钥各一张卡片。
-          · 卡片只放「列表」，添加 / 生成收进标题行右侧的按钮，点开是对话框（FormDialog）——
-            以前三张卡片各挂一个常驻的添加表单，密钥还是明文输入，页面一半是输入框；
+          · 卡片只放「列表」，默认收起（标题行右侧的箭头展开），标题带「已用/容量」；添加 / 生成收进
+            标题行右侧的按钮，点开是对话框（FormDialog）；空类别显示一行可点的「添加第一个…」；
           · 平时每行只有主操作（取码 / 公钥 / 复制）；点页头「管理」才出现复选框、重命名、删除，
             同时主操作和页头的「刷新」收起（管理模式只做管理）；批量删除按钮在管理模式下勾选了条目才出现；
-          · 操作结果用 InfoBar（成功 / 失败有颜色区分，可关闭），不再是一行灰字。
+          · 操作结果用 InfoBar（成功 2 秒自动收起，失败留着可关闭）。
     -->
     <ScrollViewer VerticalScrollBarVisibility="Auto" h:WheelScroll.Enabled="True">
         <c:PageContainer>
@@ -37,45 +37,65 @@
 
                 <v:PairingBanner x:Name="PairBanner" />
 
+                <!-- 刷新进度：服务端缓存没命中时要从设备逐条读名字（满的 TOTP 有 128 条），可能要几十秒；
+                     读的过程中说正在读哪一类、百分比和条数。服务还没报总数（先比对摘要）时进度条不定 -->
+                <StackPanel x:Name="LoadingPanel" Margin="0,0,0,12" Visibility="Collapsed">
+                    <TextBlock x:Name="LoadingText" Style="{StaticResource Caption}" Margin="0,0,0,6" />
+                    <ProgressBar x:Name="LoadingBar" IsIndeterminate="True" Height="4" Minimum="0" Maximum="100" />
+                </StackPanel>
+
                 <!-- 操作结果：紧跟页头，三张卡片再长也看得到 -->
                 <ui:InfoBar x:Name="ResultBar" IsOpen="False" IsClosable="True" Margin="0,0,0,8" />
 
-                <!-- TOTP -->
-                <c:SettingCard Icon="Timer24" Title="{loc:Tr keys.totp}" Description="{loc:Tr keys.totp.desc}">
+                <!-- 三类各一张卡片，顺序与 Linux 一致：TOTP → API → SSH；默认收起，标题带「已用/容量」 -->
+                <c:SettingCard x:Name="OtpCard" Icon="Timer24" Title="{loc:Tr keys.totp}" Description="{loc:Tr keys.totp.desc}">
                     <c:SettingCard.Action>
-                        <ui:Button Content="{loc:Tr common.add}" Icon="{ui:SymbolIcon Add24}"
-                                   AutomationProperties.Name="{loc:Tr keys.totp.add}" Click="OnAddOtpClick" />
+                        <StackPanel Orientation="Horizontal">
+                            <ui:Button x:Name="OtpAddBtn" Content="{loc:Tr common.add}" Icon="{ui:SymbolIcon Add24}"
+                                       AutomationProperties.Name="{loc:Tr keys.totp.add}" Click="OnAddOtpClick" />
+                            <ui:Button x:Name="OtpChevron" Icon="{ui:SymbolIcon ChevronDown24}" Appearance="Transparent"
+                                       BorderBrush="Transparent" Padding="8,6" Margin="4,0,0,0"
+                                       ToolTip="{loc:Tr keys.expand}" AutomationProperties.Name="{loc:Tr keys.expand}"
+                                       Tag="Otp" Click="OnChevronClick" />
+                        </StackPanel>
                     </c:SettingCard.Action>
-                    <StackPanel Margin="0,12,0,0">
+                    <StackPanel x:Name="OtpBody" Margin="0,12,0,0" Visibility="Collapsed">
                         <ItemsControl x:Name="OtpPanel" Focusable="False" />
-                        <TextBlock x:Name="OtpEmpty" Text="{loc:Tr common.none}" Style="{StaticResource CaptionTertiary}"
-                                   Margin="0,0,0,0" Visibility="Collapsed" />
+                        <ContentControl x:Name="OtpEmpty" Focusable="False" Visibility="Collapsed" />
                     </StackPanel>
                 </c:SettingCard>
 
-                <!-- SSH -->
-                <c:SettingCard Icon="Key24" Title="{loc:Tr keys.ssh}" Description="{loc:Tr keys.ssh.desc}">
+                <c:SettingCard x:Name="ApiCard" Icon="Password24" Title="{loc:Tr keys.api}" Description="{loc:Tr keys.api.desc}">
                     <c:SettingCard.Action>
-                        <ui:Button Content="{loc:Tr common.generate}" Icon="{ui:SymbolIcon Add24}"
-                                   AutomationProperties.Name="{loc:Tr keys.ssh.gen}" Click="OnGenSshClick" />
+                        <StackPanel Orientation="Horizontal">
+                            <ui:Button x:Name="ApiAddBtn" Content="{loc:Tr common.add}" Icon="{ui:SymbolIcon Add24}"
+                                       AutomationProperties.Name="{loc:Tr keys.api.add}" Click="OnAddApiClick" />
+                            <ui:Button x:Name="ApiChevron" Icon="{ui:SymbolIcon ChevronDown24}" Appearance="Transparent"
+                                       BorderBrush="Transparent" Padding="8,6" Margin="4,0,0,0"
+                                       ToolTip="{loc:Tr keys.expand}" AutomationProperties.Name="{loc:Tr keys.expand}"
+                                       Tag="Api" Click="OnChevronClick" />
+                        </StackPanel>
                     </c:SettingCard.Action>
-                    <StackPanel Margin="0,12,0,0">
-                        <ItemsControl x:Name="SshPanel" Focusable="False" />
-                        <TextBlock x:Name="SshEmpty" Text="{loc:Tr common.none}" Style="{StaticResource CaptionTertiary}"
-                                   Margin="0,0,0,0" Visibility="Collapsed" />
-                    </StackPanel>
-                </c:SettingCard>
-
-                <!-- API -->
-                <c:SettingCard Icon="Password24" Title="{loc:Tr keys.api}" Description="{loc:Tr keys.api.desc}">
-                    <c:SettingCard.Action>
-                        <ui:Button Content="{loc:Tr common.add}" Icon="{ui:SymbolIcon Add24}"
-                                   AutomationProperties.Name="{loc:Tr keys.api.add}" Click="OnAddApiClick" />
-                    </c:SettingCard.Action>
-                    <StackPanel Margin="0,12,0,0">
+                    <StackPanel x:Name="ApiBody" Margin="0,12,0,0" Visibility="Collapsed">
                         <ItemsControl x:Name="ApiPanel" Focusable="False" />
-                        <TextBlock x:Name="ApiEmpty" Text="{loc:Tr common.none}" Style="{StaticResource CaptionTertiary}"
-                                   Margin="0,0,0,0" Visibility="Collapsed" />
+                        <ContentControl x:Name="ApiEmpty" Focusable="False" Visibility="Collapsed" />
+                    </StackPanel>
+                </c:SettingCard>
+
+                <c:SettingCard x:Name="SshCard" Icon="Key24" Title="{loc:Tr keys.ssh}" Description="{loc:Tr keys.ssh.desc}">
+                    <c:SettingCard.Action>
+                        <StackPanel Orientation="Horizontal">
+                            <ui:Button x:Name="SshAddBtn" Content="{loc:Tr common.generate}" Icon="{ui:SymbolIcon Add24}"
+                                       AutomationProperties.Name="{loc:Tr keys.ssh.gen}" Click="OnGenSshClick" />
+                            <ui:Button x:Name="SshChevron" Icon="{ui:SymbolIcon ChevronDown24}" Appearance="Transparent"
+                                       BorderBrush="Transparent" Padding="8,6" Margin="4,0,0,0"
+                                       ToolTip="{loc:Tr keys.expand}" AutomationProperties.Name="{loc:Tr keys.expand}"
+                                       Tag="Ssh" Click="OnChevronClick" />
+                        </StackPanel>
+                    </c:SettingCard.Action>
+                    <StackPanel x:Name="SshBody" Margin="0,12,0,0" Visibility="Collapsed">
+                        <ItemsControl x:Name="SshPanel" Focusable="False" />
+                        <ContentControl x:Name="SshEmpty" Focusable="False" Visibility="Collapsed" />
                     </StackPanel>
                 </c:SettingCard>
             </StackPanel>

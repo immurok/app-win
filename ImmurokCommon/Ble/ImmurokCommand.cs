@@ -14,6 +14,7 @@ public enum ImmurokCommand : byte
     EnrollCancel = 0x11,
     DeleteFp     = 0x12,
     FpList       = 0x13,
+    FpDiag       = 0x14, // 指纹诊断模式开关，payload [on:1]，固件 1.9.5+；重发 [1] 即续期，设备侧 60s 自动失效
 
     FpMatchAck   = 0x22,
 
@@ -68,6 +69,8 @@ public enum FpEnrollEvent : byte
     LiftFinger = 0x03,
     Complete   = 0x04,
     Overlap    = 0x06, // 重叠过多，移指重按
+    ImageSmall = 0x07, // 接触面积太小，这一次不算，重按（固件 1.9.6+）
+    ImageMessy = 0x08, // 图像太乱，这一次不算，重按（固件 1.9.6+）
     Failed     = 0xFF, // 含 0xFD / 0xFE
 }
 
@@ -86,6 +89,7 @@ public static class NotifyOpcode
 {
     public const byte SignedFpMatch = 0x21;   // [0x21][page_id:2B LE][hmac:8B] = 11B
     public const byte FpMatchEvent  = 0x23;   // 1B
+    public const byte FpDiag        = 0x24;   // 8B：诊断模式下一次触摸的结局，见 Diagnostics/FpDiag.cs
     public const byte EnrollProgress = 0x11;  // 4B
     public const byte PairStatus    = 0xF0;   // 6B
     public const byte LinkParams    = 0xE1;   // 1B：BLE 连接参数不达标

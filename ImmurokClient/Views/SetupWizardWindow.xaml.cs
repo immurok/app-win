@@ -540,6 +540,9 @@ public partial class SetupWizardWindow : FluentWindow
         if (_passConfigured)
         {
             p.Children.Add(StatusLabel(true, T("wizard.password.done")));
+            // 存过也留一个重设入口：存错了（常见是存成 PIN）回到这一步要能改。
+            p.Children.Add(ActionButton(T("setup.pass.change"), SymbolRegular.Key24, Linked && !_busy,
+                OnSetPasswordClick, ControlAppearance.Secondary));
             return;
         }
         // 写凭据要过设备上的指纹门，未绑定时必然失败，按钮置灰。
@@ -644,7 +647,7 @@ public partial class SetupWizardWindow : FluentWindow
 
     private async void OnSetPasswordClick(object sender, RoutedEventArgs e) => await RunBusyAsync(async () =>
     {
-        var (ok, pwd) = PasswordDialog.Show(this, T("wizard.password.set"));
+        var (ok, pwd) = PasswordDialog.Show(this, T(_passConfigured ? "setup.pass.change" : "wizard.password.set"));
         if (!ok || string.IsNullOrEmpty(pwd)) return;
 
         // 密码在输入框里已经向 Windows 校验过了（PasswordDialog），这里只管存。
@@ -787,12 +790,16 @@ public partial class SetupWizardWindow : FluentWindow
     }
 
     private static UIElement PrimaryButton(string text, SymbolRegular symbol, bool enabled, RoutedEventHandler onClick)
+        => ActionButton(text, symbol, enabled, onClick, ControlAppearance.Primary);
+
+    private static UIElement ActionButton(string text, SymbolRegular symbol, bool enabled, RoutedEventHandler onClick,
+        ControlAppearance appearance)
     {
         var b = new Button
         {
             Content = text,
             Icon = new SymbolIcon { Symbol = symbol },
-            Appearance = ControlAppearance.Primary,
+            Appearance = appearance,
             IsEnabled = enabled,
             HorizontalAlignment = HorizontalAlignment.Center,
             Padding = new Thickness(20, 8, 20, 8),

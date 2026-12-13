@@ -172,6 +172,36 @@ public sealed class PipeClient
         }
     }
 
+    /// <summary>
+    /// 指纹识别测试流：连接后发 FP:DIAG，把服务端推来的每一帧交给 <paramref name="onFrame"/>，
+    /// 直到 <paramref name="ct"/> 取消（关闭连接，服务端随即让设备退出诊断模式）或连接断开。
+    /// 返回 null = 调用方取消；否则是结束原因（<c>ERROR:*</c> / <c>DENY:*</c>）。
+    /// </summary>
+    public async Task<string?> FpDiagStreamAsync(Action<string> onFrame, CancellationToken ct)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeNames.ClientService,
+                PipeDirection.InOut, PipeOptions.Asynchronous);
+            try { await client.ConnectAsync(3000, ct).ConfigureAwait(false); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return "ERROR:NOSERVICE"; }
+
+            await IpcFraming.WriteFrameAsync(client, $"{IpcProtocol.Fp}:{IpcProtocol.FpDiag}", ct)
+                .ConfigureAwait(false);
+            while (true)
+            {
+                string? frame = await IpcFraming.ReadFrameAsync(client, ct).ConfigureAwait(false);
+                if (frame is null) return "ERROR:DISCONNECTED";
+                if (frame.StartsWith(IpcProtocol.Error, StringComparison.Ordinal)
+                    || frame.StartsWith(IpcProtocol.Deny, StringComparison.Ordinal))
+                    return frame;
+                onFrame(frame);
+            }
+        }
+        catch (OperationCanceledException) { return null; }
+        catch (Exception) { return ct.IsCancellationRequested ? null : "ERROR:DISCONNECTED"; }
+    }
+
     /// <summary>删除指纹（设备端要过 30s 指纹门，故本地超时留出余量）。</summary>
     public Task<string?> FpDeleteAsync(byte slot, CancellationToken ct = default)
         => SendAsync($"{IpcProtocol.Fp}:{IpcProtocol.FpDelete}:{slot}", timeoutMs: 40000, ct: ct);
@@ -205,6 +235,42 @@ public sealed class PipeClient
     // ---- 密钥库 ----
     public Task<string?> KeyListAsync(byte cat, CancellationToken ct = default)
         => SendAsync($"{IpcProtocol.Key}:{IpcProtocol.KeyList}:{cat}", timeoutMs: 30000, ct: ct);
+
+    /// <summary>
+    /// 带进度的列表（KEY:LISTP，流式）：onProgress(已读, 总数) 在后台线程回调，返回末帧（同 KEY:LIST）。
+    /// 设备摘要命中服务端缓存时没有进度帧。老版本服务不认这条命令时退回 <see cref="KeyListAsync"/>。
+    /// 单帧之间超过 30s 没动静按超时处理（返回 null）。
+    /// </summary>
+    public async Task<string?> KeyListStreamAsync(byte cat, Action<int, int> onProgress, CancellationToken ct = default)
+    {
+        string? last;
+        try
+        {
+            using var client = new NamedPipeClientStream(".", PipeNames.ClientService,
+                PipeDirection.InOut, PipeOptions.Asynchronous);
+            await client.ConnectAsync(5000, ct).ConfigureAwait(false);
+            await IpcFraming.WriteFrameAsync(client, $"{IpcProtocol.Key}:{IpcProtocol.KeyListProgress}:{cat}", ct)
+                .ConfigureAwait(false);
+            while (true)
+            {
+                using var frameCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                frameCts.CancelAfter(30000);
+                string? frame = await IpcFraming.ReadFrameAsync(client, frameCts.Token).ConfigureAwait(false);
+                if (frame is null) return null;
+                if (frame.StartsWith("PROGRESS:", StringComparison.Ordinal))
+                {
+                    string[] p = frame.Split(IpcProtocol.Sep);
+                    if (p.Length >= 3 && int.TryParse(p[1], out int done) && int.TryParse(p[2], out int total))
+                        onProgress(done, total);
+                    continue;
+                }
+                last = frame;
+                break;
+            }
+        }
+        catch (Exception) { return null; }
+        return last == IpcProtocol.ErrUnknownCommand ? await KeyListAsync(cat, ct).ConfigureAwait(false) : last;
+    }
 
     public Task<string?> KeyOtpAsync(byte idx, CancellationToken ct = default)
         => SendAsync($"{IpcProtocol.Key}:{IpcProtocol.KeyOtp}:{idx}", timeoutMs: 35000, ct: ct);

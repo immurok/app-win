@@ -16,8 +16,13 @@
                         <TextBlock Text="{loc:Tr fp.title}" Style="{StaticResource PageTitle}" />
                         <TextBlock x:Name="CountText" Text="{loc:Tr common.loading}" Style="{StaticResource PageSubtitle}" />
                     </StackPanel>
-                    <ui:Button Content="{loc:Tr common.refresh}" Icon="{ui:SymbolIcon ArrowClockwise24}"
-                               Appearance="Secondary" Margin="0,6,0,0" Click="OnRefreshClick" />
+                    <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                        <!-- 指纹识别测试：多按几次，看成功率和失败原因（固件 1.9.5+） -->
+                        <ui:Button Content="{loc:Tr fp.test}" Icon="{ui:SymbolIcon Pulse24}"
+                                   Appearance="Secondary" Margin="0,0,8,0" Click="OnTestClick" />
+                        <ui:Button Content="{loc:Tr common.refresh}" Icon="{ui:SymbolIcon ArrowClockwise24}"
+                                   Appearance="Secondary" Click="OnRefreshClick" />
+                    </StackPanel>
                 </c:AdaptiveRow>
 
                 <v:PairingBanner x:Name="PairBanner" />

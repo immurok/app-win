@@ -13,11 +13,13 @@ public sealed class KeyQueries
 {
     private readonly BleManager _ble;
     private readonly AppSettings _settings;
+    private readonly KeyListCache _list;
 
-    public KeyQueries(BleManager ble, AppSettings settings)
+    public KeyQueries(BleManager ble, AppSettings settings, KeyListCache list)
     {
         _ble = ble;
         _settings = settings;
+        _list = list;
     }
 
     /// <summary>类别名 → 设备类别号；不认识返回 -1。</summary>
@@ -29,16 +31,11 @@ public sealed class KeyQueries
         _ => -1,
     };
 
+    /// <summary>名字列表。走 <see cref="KeyListCache"/>：设备摘要没变时只发一条 KEY_COUNT。</summary>
     public async Task<List<string>> ListNamesAsync(byte cat)
     {
-        int count = await _ble.GetKeyCountAsync(cat).ConfigureAwait(false);
-        var names = new List<string>();
-        for (byte i = 0; i < count; i++)
-        {
-            string? n = await NameAtAsync(cat, i).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(n)) names.Add(n);
-        }
-        return names;
+        var entries = await _list.GetAsync(cat).ConfigureAwait(false);
+        return entries is null ? new List<string>() : entries.Select(e => e.Name).Where(n => n.Length > 0).ToList();
     }
 
     /// <summary>
@@ -74,19 +71,7 @@ public sealed class KeyQueries
 
     private async Task<int> FindIndexAsync(byte cat, string name)
     {
-        int count = await _ble.GetKeyCountAsync(cat).ConfigureAwait(false);
-        for (byte i = 0; i < count; i++)
-        {
-            string? n = await NameAtAsync(cat, i).ConfigureAwait(false);
-            if (n == name) return i;
-        }
-        return -1;
-    }
-
-    private async Task<string?> NameAtAsync(byte cat, byte idx)
-    {
-        if (cat == BleManager.CatOtp)
-            return (await _ble.ReadOtpNameServiceAsync(idx).ConfigureAwait(false))?.Name;
-        return await _ble.ReadKeyNameAsync(cat, idx).ConfigureAwait(false);
+        var entries = await _list.GetAsync(cat).ConfigureAwait(false);
+        return entries?.FirstOrDefault(e => e.Name == name)?.Index ?? -1;
     }
 }

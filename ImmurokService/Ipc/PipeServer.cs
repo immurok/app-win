@@ -117,11 +117,33 @@ public sealed class PipeServer : IAsyncDisposable
                     continue;
                 }
 
+                // 指纹识别测试：流一直开到客户端关闭连接（或发来任何一帧）为止。
+                if (request == $"{IpcProtocol.Fp}:{IpcProtocol.FpDiag}")
+                {
+                    await _handlers.HandleFpDiagStreamAsync(
+                        caller,
+                        frame => IpcFraming.WriteFrameAsync(server, frame, ct),
+                        () => IpcFraming.ReadFrameAsync(server, ct),
+                        ct).ConfigureAwait(false);
+                    break; // 流结束即收场：对端已关，或它发来的那一帧只是「停」
+                }
+
                 // 配对也是流式命令：设备的指纹门/按键阶段要实时推给界面。
                 // CliServer 仍走 HandleAsync 里的非流式 PAIR:START（imk 不需要分步提示）。
                 if (request == $"{IpcProtocol.Pair}:{IpcProtocol.PairStart}")
                 {
                     await _handlers.HandlePairStartStreamAsync(
+                        caller,
+                        frame => IpcFraming.WriteFrameAsync(server, frame, ct),
+                        ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                // 带进度的密钥列表（Keys 页刷新）：一路推 PROGRESS:<已读>:<总数>，末帧同 KEY:LIST。
+                if (request.StartsWith("KEY:LISTP:", StringComparison.Ordinal))
+                {
+                    await _handlers.HandleKeyListStreamAsync(
+                        request,
                         caller,
                         frame => IpcFraming.WriteFrameAsync(server, frame, ct),
                         ct).ConfigureAwait(false);

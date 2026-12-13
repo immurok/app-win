@@ -66,7 +66,8 @@ public partial class SetupPage : Page
             _ => T("msg.setup.pass_status", r),
         };
 
-        // 已配置：显示隐藏的清除按钮（悬停才可见）；未配置：始终显示设置按钮。
+        // 已配置：始终显示更改按钮，清除按钮悬停才可见；未配置：始终显示设置按钮。
+        ChangeBtn.Visibility = _configured ? Visibility.Visible : Visibility.Collapsed;
         ClearBtn.Visibility = _configured ? Visibility.Visible : Visibility.Collapsed;
         SetBtn.Visibility = _configured ? Visibility.Collapsed : Visibility.Visible;
         UpdateClearButtonReveal(PassStatusRow.IsMouseOver);
@@ -112,7 +113,9 @@ public partial class SetupPage : Page
 
     private async void OnSetClick(object sender, RoutedEventArgs e)
     {
-        var (ok, pwd) = PasswordDialog.Show(Window.GetWindow(this), T("setup.pass.set"));
+        // 「设置」和「更改」共用这一个入口：PASS:SET 直接覆盖已存的那份，不用先清除。
+        var (ok, pwd) = PasswordDialog.Show(Window.GetWindow(this),
+            T(_configured ? "setup.pass.change" : "setup.pass.set"));
         if (!ok || string.IsNullOrEmpty(pwd)) return;
 
         // 密码在输入框里已经向 Windows 校验过了（PasswordDialog），这里只管存。
