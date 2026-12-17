@@ -17,7 +17,7 @@
 ;    并始终保留密码登录作为后备。
 
 #ifndef AppVersion
-  #define AppVersion "0.8.0-beta.1"
+  #define AppVersion "0.8.0"
 #endif
 #ifndef StageDir
   #define StageDir "stage"
