@@ -100,6 +100,7 @@ public sealed class PipeServer : IAsyncDisposable
                 if (request is null) break; // 连接关闭
 
                 if (request.StartsWith("FP:ROUTESET:", StringComparison.Ordinal) ||
+                    request.StartsWith("FP:DELETE:", StringComparison.Ordinal) ||
                     request.StartsWith("PASS:SET:", StringComparison.Ordinal))
                 {
                     await HandleCancellableRequestAsync(server, request, caller, ct).ConfigureAwait(false);

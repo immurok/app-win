@@ -413,15 +413,20 @@ public partial class FingerprintPage : Page
             if (HasEdits) StatusText.Text = T("routing.save_first");
             return;
         }
+        ushort? revision = _routing?.Revision;
         if (!await PairingGuard.EnsurePairedAsync(Window.GetWindow(this))) return;
         _busy = true;
         try
         {
             // 删除指纹要在设备上过指纹门，弹认证窗（含 30s 倒计时）。
-            string? r = FpAuthDialog.Run(Window.GetWindow(this),
+            string? r = FpAuthDialog.RunCancellable(Window.GetWindow(this),
                 T("msg.fpauth.fp_delete", slot),
-                () => AppServices.Pipe.FpDeleteAsync(slot));
-            StatusText.Text = r?.Contains("DELETED") == true ? T("msg.fp.delete_ok", slot) : T("common.delete_fail", r ?? "");
+                ct => revision is { } expected
+                    ? AppServices.Pipe.ChangeRoutingAsync(expected, RoutingAction.DeleteFingerprint, slot, ct: ct)
+                    : AppServices.Pipe.FpDeleteAsync(slot, ct));
+            StatusText.Text = r == "ERROR:STALE" ? T("routing.stale")
+                : r is "OK:DELETED" or IpcProtocol.Ok ? T("msg.fp.delete_ok", slot)
+                : T("common.delete_fail", r ?? "");
             await RefreshAsync();
         }
         finally { _busy = false; }
@@ -439,9 +444,9 @@ public partial class FingerprintPage : Page
             _busy = true;
             try
             {
-                string? r = FpAuthDialog.Run(Window.GetWindow(this),
+                string? r = FpAuthDialog.RunCancellable(Window.GetWindow(this),
                     T("msg.fpauth.fp_delete_switch"),
-                    () => AppServices.Pipe.FpDeleteAsync(SwitchSlot));
+                    ct => AppServices.Pipe.FpDeleteAsync(SwitchSlot, ct));
                 StatusText.Text = r?.Contains("DELETED") == true ? T("msg.fp.switch_del_ok") : T("common.delete_fail", r ?? "");
                 await RefreshAsync();
             }

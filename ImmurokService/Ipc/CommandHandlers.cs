@@ -505,7 +505,7 @@ public sealed class CommandHandlers
             {
                 if (parts.Length < 3 || !byte.TryParse(parts[2], out byte slot))
                     return IpcProtocol.ErrInvalidSlot;
-                bool ok = await _ble.DeleteFingerprintAsync(slot);
+                bool ok = await _ble.DeleteFingerprintAsync(slot, ct);
                 return ok ? $"{IpcProtocol.Ok}:DELETED" : IpcProtocol.ErrDeleteFailed;
             }
             case IpcProtocol.FpStatus:

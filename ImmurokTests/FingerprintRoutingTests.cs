@@ -43,6 +43,9 @@ public class FingerprintRoutingTests
             FingerprintRouting.EncodeChange(0x1234, RoutingAction.Destination, 4, [0]));
         Assert.Null(FingerprintRouting.EncodeChange(1, RoutingAction.Destination, 5, [2]));
         Assert.Null(FingerprintRouting.EncodeChange(1, RoutingAction.Restore, 0, []));
+        Assert.Equal(new byte[] { 0x34, 0x12, 5, 4 },
+            FingerprintRouting.EncodeChange(0x1234, RoutingAction.DeleteFingerprint, 4, []));
+        Assert.Null(FingerprintRouting.EncodeChange(1, RoutingAction.DeleteFingerprint, 5, []));
     }
 
     [Fact]

@@ -4,7 +4,7 @@ using System.Text;
 
 namespace ImmurokCommon.Ble;
 
-public enum RoutingAction : byte { Destination, Rename, Restore, AddHost, Unlink }
+public enum RoutingAction : byte { Destination, Rename, Restore, AddHost, Unlink, DeleteFingerprint }
 
 public readonly record struct RoutingStatus(ushort Revision, byte Hosts, byte Dormant, byte Fingers);
 public readonly record struct FingerprintRoute(ushort Revision, byte Destination, string Name);
@@ -14,6 +14,7 @@ public static class FingerprintRouting
     public const byte StatusIndex = 0xff;
     public const byte SlotCount = 5;
     public const int MaxNameBytes = 24;
+    public const byte UnlinkCommitted = 1;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     public static bool IsLegacyStatusResponse(ReadOnlySpan<byte> data) =>
@@ -58,6 +59,7 @@ public static class FingerprintRouting
         {
             RoutingAction.Destination => index < SlotCount && value.Length == 1 && value[0] <= 2,
             RoutingAction.Rename => index < SlotCount && IsValidName(value),
+            RoutingAction.DeleteFingerprint => index < SlotCount && value.IsEmpty,
             RoutingAction.Restore or RoutingAction.AddHost or RoutingAction.Unlink =>
                 index is 1 or 2 && value.IsEmpty,
             _ => false,
