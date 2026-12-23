@@ -1681,12 +1681,12 @@ public sealed partial class BleManager : IAsyncDisposable
         ClearedLocalOnly,
         /// <summary>设备明确拒绝（活跃槽不是本机）。</summary>
         Rejected,
+        Unconfirmed,
     }
 
     /// <summary>
     /// 解绑本机所在的槽（SLOT_CLEAR 无 payload，无指纹门）。设备清槽后**重启**，
-    /// 因此「断开/无响应/超时」= 成功；仅明确收到 0xF2（NOT_PAIRED，活跃槽不是本机）才是拒绝。
-    /// 成功后清本地 shared_key。
+    /// 仅确认成功或已知旧协议设备断开时清本地 shared_key。
     ///
     /// <para>待解绑的设备不在身边（未连接）时不能直接失败：否则本机会被旧绑定永久卡住、
     /// 无法改配新设备。此时退化为「只清本地绑定数据」——本机随后即可与新设备配对，
@@ -1701,24 +1701,12 @@ public sealed partial class BleManager : IAsyncDisposable
             return ClearOwnResult.ClearedLocalOnly;
         }
 
-        // 只有「设备明确回了拒绝」才保留本地绑定；断开、超时、写失败一概按已清处理。
-        // 设备收到 0x3C 后当场清槽 + 擦 BLE bond + 重启，回复多半送不出来，这条路径才是常态。
-        // 这里若因为拿不到确认就跳过 ClearPairing，本机会留着一把对端已作废的 shared_key，
-        // 界面显示「已绑定的设备未连接」，而且再也解不掉（设备侧已经没这个槽了）。
-        byte[]? r;
-        try
-        {
-            r = await SendCommandAsync(ImmurokCommand.SlotClear, timeoutMs: 10000);
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex, "解绑本机：发送 SLOT_CLEAR 期间链路中断，按设备已清处理");
-            r = null;
-        }
-
-        if ((r is { Length: >= 2 } && r[1] == 0xF2) ||
-            (r is [var status] && status != (byte)ImmurokStatus.Ok))
-            return ClearOwnResult.Rejected; // 设备明确拒绝：本机不是活跃槽
+        var (response, disconnected) = await SendLegacySlotClearAsync([], 10000).ConfigureAwait(false);
+        if (response is [(byte)ImmurokCommand.SlotClear, 0xF2])
+            return ClearOwnResult.Rejected;
+        if (response is not ([0] or [(byte)ImmurokCommand.SlotClear, 0]) &&
+            !(response is null && disconnected))
+            return ClearOwnResult.Unconfirmed;
 
         _security.ClearPairing();
         _log.LogInformation("解绑本机完成，本地绑定数据已清除");
@@ -1731,7 +1719,7 @@ public sealed partial class BleManager : IAsyncDisposable
     /// </summary>
     public async Task<bool> ClearOtherSlotAsync(byte slot)
     {
-        byte[]? r = await SendCommandAsync(ImmurokCommand.SlotClear, new[] { slot });
+        var (r, _) = await SendLegacySlotClearAsync([slot], 5000).ConfigureAwait(false);
         if (r is not { Length: >= 1 }) return false;
 
         if (r[0] == (byte)ImmurokStatus.WaitFingerprint) // 0x11 → 等指纹
@@ -1740,7 +1728,32 @@ public sealed partial class BleManager : IAsyncDisposable
             return res is { Length: >= 1 } && res[0] == (byte)ImmurokStatus.Ok;
         }
         // 无门路径 [0x3C][status]
-        return r.Length >= 2 ? r[1] == 0x00 : r[0] == 0x00;
+        return r is [0] or [(byte)ImmurokCommand.SlotClear, 0];
+    }
+
+    private async Task<(byte[]? Response, bool Disconnected)> SendLegacySlotClearAsync(
+        byte[] payload, int timeoutMs)
+    {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        if (link is null || await GetKeyCheckAsync(1500).ConfigureAwait(false) != KeyCheck.Verified)
+            return (null, false);
+
+        bool SameLink() => generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar);
+        await _cmdGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!SameLink() || _keyCheck != KeyCheck.Verified || _pendingFpGate is not null)
+                return (null, false);
+            byte[]? capabilities = await SendCommandLockedAsync(ImmurokCommand.RouteRead,
+                [FingerprintRouting.StatusIndex], 5000, CancellationToken.None, link).ConfigureAwait(false);
+            if (!SameLink() || !FingerprintRouting.IsLegacyStatusResponse(capabilities))
+                return (null, false);
+            byte[]? response = await SendCommandLockedAsync(ImmurokCommand.SlotClear,
+                payload, timeoutMs, CancellationToken.None, link).ConfigureAwait(false);
+            return (response, !SameLink());
+        }
+        finally { _cmdGate.Release(); }
     }
 
     /// <summary>
@@ -2167,7 +2180,9 @@ public sealed partial class BleManager : IAsyncDisposable
         if (link is null || !ReferenceEquals(link, _cmdChar) ||
             generation != Volatile.Read(ref _connectionGeneration))
             return GateOutcome.Timeout;
-        bool legacy = capabilities is [(byte)ImmurokStatus.ErrUnknown] or [(byte)ImmurokStatus.ErrInvalidParam];
+        if (capabilities is [(byte)ImmurokStatus.ErrNoFpEnrolled])
+            return GateOutcome.NoFingerprint;
+        bool legacy = FingerprintRouting.IsLegacyStatusResponse(capabilities);
         if (!legacy && (capabilities is null || FingerprintRouting.ParseStatus(capabilities) is null))
             return GateOutcome.Timeout;
         var command = legacy ? ImmurokCommand.AuthRequest : ImmurokCommand.CredentialConfirm;

@@ -6,6 +6,16 @@ namespace ImmurokTests;
 public class FingerprintRoutingTests
 {
     [Fact]
+    public void MissingCapabilityReplyDoesNotSelectLegacyUnlink()
+    {
+        Assert.False(FingerprintRouting.IsLegacyStatusResponse([]));
+        Assert.False(FingerprintRouting.IsLegacyStatusResponse([0xfd]));
+        Assert.False(FingerprintRouting.IsLegacyStatusResponse([0, 1, 0, 1, 0, 1]));
+        Assert.True(FingerprintRouting.IsLegacyStatusResponse([0xff]));
+        Assert.True(FingerprintRouting.IsLegacyStatusResponse([0xf3]));
+    }
+
+    [Fact]
     public void ReadsRevisionAndDormantHostFromStatus()
     {
         var status = FingerprintRouting.ParseStatus([0, 0x34, 0x12, 3, 2, 0x25]);

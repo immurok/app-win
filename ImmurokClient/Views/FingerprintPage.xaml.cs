@@ -322,6 +322,7 @@ public partial class FingerprintPage : Page
                 StatusText.Text = T("routing.save_unknown");
                 return;
             }
+            bool reviewRequired = result == "ERROR:STALE" || _routing?.Revision != revision;
             int saved = 0;
             foreach (var change in changes)
             {
@@ -331,16 +332,16 @@ public partial class FingerprintPage : Page
                 {
                     string name = System.Text.Encoding.UTF8.GetString(change.Value);
                     if (editor.Route.Name == name) saved++;
-                    else editor.Name.Text = name;
+                    else if (!reviewRequired) editor.Name.Text = name;
                 }
                 else if (editor.Route.Destination == change.Value[0])
                     saved++;
-                else
+                else if (!reviewRequired)
                     editor.Host.SelectedIndex = change.Value[0];
             }
-            StatusText.Text = saved == changes.Count ? T("routing.saved")
-                : T("routing.save_progress", saved, changes.Count,
-                    result == IpcProtocol.Ok ? T("routing.stale") : RoutingResult(result));
+            StatusText.Text = reviewRequired ? T("routing.save_review", saved, changes.Count)
+                : saved == changes.Count ? T("routing.saved")
+                : T("routing.save_progress", saved, changes.Count, RoutingResult(result));
         }
         finally
         {

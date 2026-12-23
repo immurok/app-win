@@ -259,7 +259,17 @@ public partial class DevicePage : Page
             if (slot1) Slot1ActionBtn.Visibility = Visibility.Collapsed;
             if (slot2) Slot2ActionBtn.Visibility = Visibility.Collapsed;
         }
-        _routing = _bindingValid && !_keyMismatch ? await AppServices.Pipe.RoutingStatusAsync() : null;
+        if (_bindingValid && !_keyMismatch)
+        {
+            var (routing, legacy) = await AppServices.Pipe.RoutingCapabilitiesAsync();
+            _routing = routing;
+            if (routing is null && !legacy)
+            {
+                Slot1ActionBtn.Visibility = Visibility.Collapsed;
+                Slot2ActionBtn.Visibility = Visibility.Collapsed;
+                DualHostCard.Description = T("routing.hosts_unavailable");
+            }
+        }
         if (_routing is { } routes)
         {
             DualHostCard.Description = T("routing.hosts_desc");

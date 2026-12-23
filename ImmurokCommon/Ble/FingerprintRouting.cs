@@ -16,6 +16,10 @@ public static class FingerprintRouting
     public const int MaxNameBytes = 24;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
+    public static bool IsLegacyStatusResponse(ReadOnlySpan<byte> data) =>
+        data is [(byte)ImmurokStatus.ErrUnknown] or [(byte)ImmurokStatus.ErrInvalidParam]
+            or [(byte)ImmurokStatus.ErrNoFpEnrolled];
+
     public static RoutingStatus? ParseStatus(ReadOnlySpan<byte> data)
     {
         if (data.Length != 6 || data[0] != 0 || (data[3] | data[4]) > 3)

@@ -450,7 +450,7 @@ public sealed class CommandHandlers
                     (index >= FingerprintRouting.SlotCount && index != FingerprintRouting.StatusIndex))
                     return IpcProtocol.ErrInvalidFormat;
                 byte[]? frame = await _ble.ReadRoutingAsync(index, ct);
-                if (frame is [(byte)ImmurokStatus.ErrUnknown] or [(byte)ImmurokStatus.ErrInvalidParam])
+                if (index == FingerprintRouting.StatusIndex && FingerprintRouting.IsLegacyStatusResponse(frame))
                     return "ERROR:UNSUPPORTED";
                 if (frame is null) return "ERROR:ROUTING_UNAVAILABLE";
                 bool valid = index == FingerprintRouting.StatusIndex
@@ -1149,6 +1149,7 @@ public sealed class CommandHandlers
                 {
                     BleManager.ClearOwnResult.ClearedOnDevice => $"{IpcProtocol.Ok}:DEVICE",
                     BleManager.ClearOwnResult.ClearedLocalOnly => $"{IpcProtocol.Ok}:LOCAL",
+                    BleManager.ClearOwnResult.Unconfirmed => "ERROR:SLOT_CLEAR_UNCONFIRMED",
                     _ => IpcProtocol.Reject,
                 };
             }

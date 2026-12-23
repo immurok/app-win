@@ -203,20 +203,26 @@ public sealed class PipeClient
         catch (Exception) { return ct.IsCancellationRequested ? null : "ERROR:DISCONNECTED"; }
     }
 
-    private async Task<byte[]?> ReadRoutingAsync(byte index)
+    private async Task<(byte[]? Frame, bool Legacy)> ReadRoutingAsync(byte index)
     {
         string? reply = await SendAsync($"FP:ROUTING:{index}");
-        if (reply is null || !reply.StartsWith("OK:", StringComparison.Ordinal)) return null;
-        try { return Convert.FromBase64String(reply[3..]); }
-        catch (FormatException) { return null; }
+        if (reply is null || !reply.StartsWith("OK:", StringComparison.Ordinal))
+            return (null, reply == "ERROR:UNSUPPORTED");
+        try { return (Convert.FromBase64String(reply[3..]), false); }
+        catch (FormatException) { return (null, false); }
     }
 
     public async Task<RoutingStatus?> RoutingStatusAsync()
-        => await ReadRoutingAsync(FingerprintRouting.StatusIndex) is { } frame
-            ? FingerprintRouting.ParseStatus(frame) : null;
+        => (await RoutingCapabilitiesAsync()).Status;
+
+    public async Task<(RoutingStatus? Status, bool Legacy)> RoutingCapabilitiesAsync()
+    {
+        var (frame, legacy) = await ReadRoutingAsync(FingerprintRouting.StatusIndex);
+        return (FingerprintRouting.ParseStatus(frame), legacy);
+    }
 
     public async Task<FingerprintRoute?> FingerprintRouteAsync(byte slot)
-        => await ReadRoutingAsync(slot) is { } frame ? FingerprintRouting.ParseRoute(frame) : null;
+        => FingerprintRouting.ParseRoute((await ReadRoutingAsync(slot)).Frame);
 
     public Task<string?> ChangeRoutingAsync(ushort revision, RoutingAction action, byte index, byte[]? value = null,
         CancellationToken ct = default)
