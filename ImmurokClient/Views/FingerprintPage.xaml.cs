@@ -95,15 +95,10 @@ public partial class FingerprintPage : Page
             _routing = routing;
             SwitchCard.Visibility = routing.HasValue ? Visibility.Collapsed : Visibility.Visible;
             var rows = new System.Collections.Generic.List<UIElement>();
-            int count = 0;
+            _enrolledCount = System.Numerics.BitOperations.PopCount((uint)(bitmap & 31));
             for (byte i = 0; i < AuthSlotCount; i++)
-            {
-                bool enrolled = (bitmap & (1 << i)) != 0;
-                if (enrolled) count++;
-                rows.Add(BuildRow(i, enrolled, routes[i]));
-            }
-            _enrolledCount = count;
-            CountText.Text = T("msg.fp.count", count, AuthSlotCount);
+                rows.Add(BuildRow(i, (bitmap & (1 << i)) != 0, routes[i]));
+            CountText.Text = T("msg.fp.count", _enrolledCount, AuthSlotCount);
             SlotPanel.ItemsSource = rows;
             _switchEnrolled = (bitmap & (1 << SwitchSlot)) != 0;
             SwitchState.Text = _switchEnrolled ? T("msg.fp.switch_enrolled") : T("msg.fp.switch_none");
@@ -156,6 +151,12 @@ public partial class FingerprintPage : Page
             Appearance = Wpf.Ui.Controls.ControlAppearance.Secondary,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        if (enrolled && _routing is not null && _enrolledCount == 1)
+        {
+            btn.IsEnabled = false;
+            btn.ToolTip = T("routing.keep_finger");
+            ToolTipService.SetShowOnDisabled(btn, true);
+        }
         if (enrolled) btn.Click += async (_, _) => await DeleteAsync(slot);
         else btn.Click += async (_, _) => await EnrollAsync(slot);
         Grid.SetColumn(btn, 3);

@@ -587,6 +587,8 @@
   "routing.confirm_add": "Open a pairing window for PC {0}. This PC may briefly disconnect.",
   "routing.confirm_unlink": "Unlink PC {0}. Its fingerprint assignments will stay inactive until explicitly restored.",
   "routing.confirm_restore": "Restore this slot's saved unlock assignments for the replacement PC {0}.",
+  "routing.keep_finger": "Enroll another fingerprint before deleting the last one.",
+  "routing.keep_host": "Add another PC before unlinking the only paired PC.",
   "routing.restore_affected": "Affected fingerprints: {0}",
   "routing.none": "None",
   "routing.pairing_window": "On the other PC, connect the device in Bluetooth settings if needed, then start pairing in Immurok and follow the fingerprint and device-button prompts."

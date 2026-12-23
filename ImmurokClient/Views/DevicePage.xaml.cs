@@ -298,6 +298,8 @@ public partial class DevicePage : Page
         bool occupied = (status.Hosts & bit) != 0;
         button.Visibility = Visibility.Visible;
         button.IsEnabled = !occupied || status.Hosts == 3;
+        button.ToolTip = button.IsEnabled ? null : T("routing.keep_host");
+        ToolTipService.SetShowOnDisabled(button, true);
         button.Content = T(occupied ? (slot == _activeSlot ? "device.unbind.self" : "device.unbind.other")
             : "routing.add_host", slot);
         button.Tag = $"{(occupied ? "managed-unlink" : "managed-add")}:{slot}";
@@ -368,6 +370,7 @@ public partial class DevicePage : Page
     private static void ConfigureSlotButton(
         Wpf.Ui.Controls.Button btn, byte slot, bool occupied, bool isSelf, bool bindingValid, bool pairHere)
     {
+        btn.ToolTip = null;
         if (!occupied)
         {
             if (!pairHere) { btn.Visibility = Visibility.Collapsed; return; }
