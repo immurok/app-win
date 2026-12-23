@@ -31,6 +31,8 @@ public enum ImmurokCommand : byte
 
     RouteRead    = 0x50,
     RouteWrite   = 0x51,
+    CredentialConfirm = 0x52,
+    ManagementCancel = 0x53,
 
     // 片上密钥库（SSH/TOTP/API）—— 本期不实现，仅保留常量以备后续
     KeyCount     = 0x60,

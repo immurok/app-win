@@ -218,9 +218,10 @@ public sealed class PipeClient
     public async Task<FingerprintRoute?> FingerprintRouteAsync(byte slot)
         => await ReadRoutingAsync(slot) is { } frame ? FingerprintRouting.ParseRoute(frame) : null;
 
-    public Task<string?> ChangeRoutingAsync(ushort revision, RoutingAction action, byte index, byte[]? value = null)
+    public Task<string?> ChangeRoutingAsync(ushort revision, RoutingAction action, byte index, byte[]? value = null,
+        CancellationToken ct = default)
         => SendAsync($"FP:ROUTESET:{revision}:{(byte)action}:{index}:{Convert.ToBase64String(value ?? [])}",
-            timeoutMs: 42000);
+            timeoutMs: 42000, ct: ct);
 
     /// <summary>删除指纹（设备端要过 30s 指纹门，故本地超时留出余量）。</summary>
     public Task<string?> FpDeleteAsync(byte slot, CancellationToken ct = default)

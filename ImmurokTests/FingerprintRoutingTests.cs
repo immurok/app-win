@@ -41,6 +41,10 @@ public class FingerprintRoutingTests
         Assert.NotNull(FingerprintRouting.EncodeName(new string('é', 12)));
         Assert.Null(FingerprintRouting.EncodeName(new string('é', 13)));
         Assert.Null(FingerprintRouting.EncodeName("line\nbreak"));
+        Assert.Null(FingerprintRouting.EncodeName("line\u0085break"));
+        Assert.Null(FingerprintRouting.EncodeChange(1, RoutingAction.Rename, 4, [0xc2, 0x85]));
+        Assert.Equal(new FingerprintRoute(2, 1, "A"),
+            FingerprintRouting.ParseRoute([0, 2, 0, 1, 3, 0x41, 0xc2, 0x85]));
         Assert.Equal(new byte[] { 1, 0, 1, 4 },
             FingerprintRouting.EncodeChange(1, RoutingAction.Rename, 4, []));
     }

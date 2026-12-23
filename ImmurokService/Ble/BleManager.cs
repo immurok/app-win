@@ -918,10 +918,13 @@ public sealed partial class BleManager : IAsyncDisposable
         HandleDisconnect();
     }
 
+    private int _connectionGeneration;
+
     private void HandleDisconnect()
     {
         bool was = _connected;
         _connected = false;
+        Interlocked.Increment(ref _connectionGeneration);
         _connectedDeviceId = null;
         _keyCheck = KeyCheck.Unknown; // 下次连上的可能是另一个槽，结论不跨会话
 
@@ -993,15 +996,25 @@ public sealed partial class BleManager : IAsyncDisposable
     public async Task<byte[]?> SendCommandAsync(
         ImmurokCommand command, byte[]? payload = null, int timeoutMs = 5000, CancellationToken ct = default)
     {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        if (!_connected || link is null) return null;
         await _cmdGate.WaitAsync(ct).ConfigureAwait(false);
-        try { return await SendCommandLockedAsync(command, payload ?? [], timeoutMs, ct).ConfigureAwait(false); }
+        try
+        {
+            return generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar)
+                ? await SendCommandLockedAsync(command, payload ?? [], timeoutMs, ct, link).ConfigureAwait(false)
+                : null;
+        }
         finally { _cmdGate.Release(); }
     }
 
     private async Task<byte[]?> SendCommandLockedAsync(
-        ImmurokCommand command, byte[] payload, int timeoutMs, CancellationToken ct)
+        ImmurokCommand command, byte[] payload, int timeoutMs, CancellationToken ct,
+        GattCharacteristic? expectedLink = null)
     {
-        if (!_connected || _cmdChar is not { } characteristic)
+        if (!_connected || _cmdChar is not { } characteristic ||
+            (expectedLink is not null && !ReferenceEquals(expectedLink, characteristic)))
             return null;
 
         var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1086,50 +1099,71 @@ public sealed partial class BleManager : IAsyncDisposable
     }
 
     public async Task<byte?> ChangeRoutingAsync(byte[] payload, CancellationToken ct)
+        => await RunManagementCommandAsync(ImmurokCommand.RouteWrite, payload, ct).ConfigureAwait(false);
+
+    private async Task<byte?> RunManagementCommandAsync(
+        ImmurokCommand command, byte[] payload, CancellationToken ct, int? expectedGeneration = null)
     {
+        int generation = expectedGeneration ?? Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        bool SameLink() => generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar);
         if (await GetKeyCheckAsync(1500).ConfigureAwait(false) != KeyCheck.Verified)
             return null;
         await _cmdGate.WaitAsync(ct).ConfigureAwait(false);
         var terminal = new TaskCompletionSource<byte?>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            if (_keyCheck != KeyCheck.Verified || _pendingFpGate is not null || _cmdChar is not { } link)
+            if (_keyCheck != KeyCheck.Verified || _pendingFpGate is not null ||
+                link is null || !SameLink())
                 return (byte)ImmurokStatus.ErrBusy;
             bool unlinkSelf = false;
             if (payload.Length >= 4 && payload[2] == (byte)RoutingAction.Unlink)
             {
-                byte[]? own = await SendCommandLockedAsync(ImmurokCommand.SlotStatus, [], 5000, ct)
+                byte[]? own = await SendCommandLockedAsync(ImmurokCommand.SlotStatus, [], 5000, ct, link)
                     .ConfigureAwait(false);
                 if (own is not [(byte)ImmurokCommand.SlotStatus, 0, _, 1 or 2] ||
-                    !ReferenceEquals(link, _cmdChar) || _keyCheck != KeyCheck.Verified)
+                    !SameLink() || _keyCheck != KeyCheck.Verified)
                     return null;
                 unlinkSelf = own[3] == payload[3];
             }
 
+            ct.ThrowIfCancellationRequested();
             lock (_pendingLock) { _routeGate = terminal; _routeGateArmed = false; }
-            byte[]? response = await SendCommandLockedAsync(ImmurokCommand.RouteWrite, payload, 5000, ct)
+            byte[]? response = await SendCommandLockedAsync(command, payload, 5000, ct, link)
                 .ConfigureAwait(false);
-            if (response is not { Length: 1 })
-                return null;
-            if (response[0] != (byte)ImmurokStatus.WaitFingerprint)
+            if (response is { Length: 1 } && response[0] != (byte)ImmurokStatus.WaitFingerprint)
+            {
+                if (command != ImmurokCommand.RouteWrite && response[0] == 0)
+                    return null;
                 return response[0];
+            }
 
             using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timer.CancelAfter(30000);
-            byte? result;
-            try { result = await terminal.Task.WaitAsync(timer.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { result = null; }
+            byte? result = null;
+            if (response is { Length: 1 })
+            {
+                try { result = await terminal.Task.WaitAsync(timer.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+            }
 
             if (result is null)
             {
                 // Cancel while still holding the transaction lock so an
                 // unrelated command cannot consume the cancellation reply.
                 lock (_pendingLock) { _routeGate = null; _routeGateArmed = false; }
-                if (ReferenceEquals(link, _cmdChar))
-                    await SendCommandLockedAsync(ImmurokCommand.GateCancel, [], 3000, CancellationToken.None)
+                if (SameLink())
+                {
+                    bool legacy = command == ImmurokCommand.AuthRequest;
+                    var cancelCommand = legacy ? ImmurokCommand.GateCancel : ImmurokCommand.ManagementCancel;
+                    byte[]? cancelled = await SendCommandLockedAsync(cancelCommand, [], 3000, CancellationToken.None, link)
                         .ConfigureAwait(false);
+                    if ((legacy || cancelled is not [(byte)ImmurokCommand.ManagementCancel, _]) &&
+                        SameLink())
+                        HandleDisconnect();
+                }
             }
-            else if (result == 0 && unlinkSelf && ReferenceEquals(link, _cmdChar))
+            else if (result == 0 && unlinkSelf && SameLink())
             {
                 ResetPairing();
             }
@@ -1184,6 +1218,7 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private void OnRspValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
     {
+        int generation = Volatile.Read(ref _connectionGeneration);
         if (!ReferenceEquals(sender, _rspChar)) return;
         byte[] data = args.CharacteristicValue.ToArray();
         if (data.Length == 0) return;
@@ -1216,7 +1251,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 if (_keyCheck == KeyCheck.Verified && _security.VerifyScreenUnlock(data))
                 {
                     _log.LogInformation("Verified screen-only fingerprint match");
-                    _ = SendCommandAsync(ImmurokCommand.FpMatchAck, timeoutMs: 3000);
+                    _ = AcknowledgeScreenMatchAsync(sender, generation);
                     SignedScreenUnlockMatched?.Invoke();
                 }
                 else
@@ -1260,7 +1295,11 @@ public sealed partial class BleManager : IAsyncDisposable
         {
             if (_routeGate is { } gate && _routeGateArmed)
             {
-                if (data.Length == 1 && data[0] != (byte)ImmurokStatus.ErrFpNotMatch)
+                if (data is [(byte)ImmurokCommand.CredentialConfirm, 0] &&
+                    _pendingCommandCode == ImmurokCommand.CredentialConfirm)
+                    gate.TrySetResult(0);
+                else if (data.Length == 1 && data[0] != (byte)ImmurokStatus.ErrFpNotMatch &&
+                         (data[0] != 0 || _pendingCommandCode != ImmurokCommand.CredentialConfirm))
                     gate.TrySetResult(data[0]);
                 return;
             }
@@ -1355,6 +1394,11 @@ public sealed partial class BleManager : IAsyncDisposable
         // 其余：在途命令响应。
         lock (_pendingLock)
         {
+            if (data is [(byte)ImmurokCommand.CredentialConfirm, _])
+                return;
+            bool cancelReply = data is [(byte)ImmurokCommand.ManagementCancel, _];
+            if (cancelReply != (_pendingResponse is not null && _pendingCommandCode == ImmurokCommand.ManagementCancel))
+                return;
             var tcs = _pendingResponse;
             _pendingResponse = null;
             if (tcs is null)
@@ -1365,11 +1409,29 @@ public sealed partial class BleManager : IAsyncDisposable
                 _log.LogInformation("收到未识别的设备通知（无在途命令）: [{Hex}]", RedactFrame(data));
                 return;
             }
-            if (_routeGate is not null && _pendingCommandCode == ImmurokCommand.RouteWrite &&
+            if (_routeGate is not null &&
+                _pendingCommandCode is ImmurokCommand.RouteWrite or ImmurokCommand.CredentialConfirm or ImmurokCommand.AuthRequest &&
                 data is [(byte)ImmurokStatus.WaitFingerprint])
                 _routeGateArmed = true;
             tcs.TrySetResult(data);
         }
+    }
+
+    private async Task AcknowledgeScreenMatchAsync(GattCharacteristic sender, int generation)
+    {
+        await _cmdGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (generation != Volatile.Read(ref _connectionGeneration) ||
+                !ReferenceEquals(sender, _rspChar) || _cmdChar is not { } characteristic)
+                return;
+            // The concurrent ACK requests no application-level response.
+            byte[] packet = [(byte)ImmurokCommand.FpMatchAck, 1, 1];
+            await Bounded(characteristic.WriteValueWithResultAsync(packet.AsBuffer(),
+                GattWriteOption.WriteWithResponse), WriteTimeoutMs).ConfigureAwait(false);
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Screen match acknowledgement failed"); }
+        finally { _cmdGate.Release(); }
     }
 
     private void HandleSignedFpMatch(byte[] data)
@@ -2097,6 +2159,29 @@ public sealed partial class BleManager : IAsyncDisposable
 
     public enum GateOutcome { Ok, Rejected, Timeout, NoFingerprint }
 
+    public async Task<GateOutcome> ConfirmCredentialChangeAsync(CancellationToken ct)
+    {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        byte[]? capabilities = await ReadRoutingAsync(FingerprintRouting.StatusIndex, ct).ConfigureAwait(false);
+        if (link is null || !ReferenceEquals(link, _cmdChar) ||
+            generation != Volatile.Read(ref _connectionGeneration))
+            return GateOutcome.Timeout;
+        bool legacy = capabilities is [(byte)ImmurokStatus.ErrUnknown] or [(byte)ImmurokStatus.ErrInvalidParam];
+        if (!legacy && (capabilities is null || FingerprintRouting.ParseStatus(capabilities) is null))
+            return GateOutcome.Timeout;
+        var command = legacy ? ImmurokCommand.AuthRequest : ImmurokCommand.CredentialConfirm;
+        byte? status = await RunManagementCommandAsync(command, [], ct, generation).ConfigureAwait(false);
+        return status switch
+        {
+            0 when ReferenceEquals(link, _cmdChar) &&
+                generation == Volatile.Read(ref _connectionGeneration) => GateOutcome.Ok,
+            (byte)ImmurokStatus.ErrNoFpEnrolled => GateOutcome.NoFingerprint,
+            null => GateOutcome.Timeout,
+            _ => GateOutcome.Rejected,
+        };
+    }
+
     /// <summary>裸指纹认证（AUTH_REQUEST 0x33，含指纹门）。用于 imk agent 运行高危命令前的用户在场确认。</summary>
     public async Task<bool> AuthenticateAsync(int timeoutMs = 30000)
         => await AuthenticateDetailedAsync(timeoutMs).ConfigureAwait(false) == GateOutcome.Ok;
@@ -2109,7 +2194,6 @@ public sealed partial class BleManager : IAsyncDisposable
     {
         byte[]? r = await SendCommandAsync(ImmurokCommand.AuthRequest, Array.Empty<byte>());
         if (r is not { Length: >= 1 }) return GateOutcome.Timeout;
-        if (r[0] == (byte)ImmurokStatus.Ok) return GateOutcome.Ok;
         if (r[0] == (byte)ImmurokStatus.WaitFingerprint)
         {
             byte[]? res = await RunFpGateAsync(timeoutMs);

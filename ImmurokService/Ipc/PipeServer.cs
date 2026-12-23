@@ -99,6 +99,13 @@ public sealed class PipeServer : IAsyncDisposable
                 string? request = await IpcFraming.ReadFrameAsync(server, ct).ConfigureAwait(false);
                 if (request is null) break; // 连接关闭
 
+                if (request.StartsWith("FP:ROUTESET:", StringComparison.Ordinal) ||
+                    request.StartsWith("PASS:SET:", StringComparison.Ordinal))
+                {
+                    await HandleCancellableRequestAsync(server, request, caller, ct).ConfigureAwait(false);
+                    break;
+                }
+
                 // 分级授权（含流式命令）：不可信调用方 / 指纹门未过 → 明确错误码，连接保留。
                 string? deny = await _handlers.AuthorizeAsync(request, caller, ct).ConfigureAwait(false);
                 if (deny is not null)
@@ -172,6 +179,31 @@ public sealed class PipeServer : IAsyncDisposable
         {
             try { if (server.IsConnected) server.Disconnect(); } catch { /* ignore */ }
             server.Dispose();
+        }
+    }
+
+    private async Task HandleCancellableRequestAsync(
+        NamedPipeServerStream server, string request, CallerIdentity? caller, CancellationToken ct)
+    {
+        using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var peerClosed = server.ReadAsync(new byte[1].AsMemory(), requestLifetime.Token).AsTask();
+        if (peerClosed.IsCompleted)
+        {
+            await peerClosed.ConfigureAwait(false);
+            return;
+        }
+        var operation = ProcessAsync();
+        bool disconnected = await Task.WhenAny(peerClosed, operation).ConfigureAwait(false) == peerClosed;
+        await requestLifetime.CancelAsync().ConfigureAwait(false);
+        string response = await operation.ConfigureAwait(false);
+        if (!disconnected)
+            await IpcFraming.WriteFrameAsync(server, response, ct).ConfigureAwait(false);
+
+        async Task<string> ProcessAsync()
+        {
+            string? deny = await _handlers.AuthorizeAsync(request, caller, requestLifetime.Token).ConfigureAwait(false);
+            requestLifetime.Token.ThrowIfCancellationRequested();
+            return deny ?? await _handlers.HandleAsync(request, caller, requestLifetime.Token).ConfigureAwait(false);
         }
     }
 

@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
@@ -31,6 +32,7 @@ public partial class FpAuthDialog : FluentWindow
     private DateTime _deadline;
     private bool _done;      // 操作已返回
     private bool _cancelled; // 用户主动取消
+    private CancellationTokenSource? _requestLifetime;
 
     private FpAuthDialog(string action)
     {
@@ -48,13 +50,23 @@ public partial class FpAuthDialog : FluentWindow
     public static T? Run<T>(System.Windows.Window? owner, string action, Func<Task<T>> op)
         => RunSteps<T>(owner, action, _ => op());
 
+    public static T? RunCancellable<T>(System.Windows.Window? owner, string action, Func<CancellationToken, Task<T>> op)
+    {
+        using var lifetime = new CancellationTokenSource();
+        return RunCore<T>(owner, action, _ => op(lifetime.Token), lifetime);
+    }
+
     /// <summary>
     /// 多步版本：批量操作里每一项都要单独过一次指纹门，回调 <c>step(说明)</c>
     /// 换文案并把 30s 倒计时重新计起，避免第二项开始就显示成已超时。
     /// </summary>
     public static T? RunSteps<T>(System.Windows.Window? owner, string action, Func<Action<string>, Task<T>> op)
+        => RunCore(owner, action, op, null);
+
+    private static T? RunCore<T>(System.Windows.Window? owner, string action, Func<Action<string>, Task<T>> op,
+        CancellationTokenSource? lifetime)
     {
-        var dlg = new FpAuthDialog(action);
+        var dlg = new FpAuthDialog(action) { _requestLifetime = lifetime };
         if (owner is not null) dlg.Owner = owner;
         else dlg.WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen;
 
@@ -69,7 +81,7 @@ public partial class FpAuthDialog : FluentWindow
             }
             catch (Exception) { result = default; }
             dlg._done = true;
-            dlg.Close();
+            if (!dlg._cancelled) dlg.Close();
         };
         dlg.ShowDialog();
         return dlg._cancelled ? default : result;
@@ -110,6 +122,7 @@ public partial class FpAuthDialog : FluentWindow
     private async void OnCloseClick(object sender, RoutedEventArgs e)
     {
         if (_done) { Close(); return; }
+        if (_requestLifetime is not null) { Close(); return; }
         // 先让设备停止等待，再关窗——否则设备会一直闪到 30s 超时。
         _cancelled = true;
         _timer.Stop();
@@ -139,6 +152,11 @@ public partial class FpAuthDialog : FluentWindow
 
     protected override void OnClosed(EventArgs e)
     {
+        if (!_done && _requestLifetime is not null)
+        {
+            _cancelled = true;
+            _requestLifetime.Cancel();
+        }
         _timer.Stop();
         _timer.Tick -= OnTick;
         base.OnClosed(e);

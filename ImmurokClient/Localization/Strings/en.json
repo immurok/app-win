@@ -574,6 +574,7 @@
   "routing.add_fingerprint": "Add fingerprint",
   "routing.name_edit_hint": "Use up to 24 UTF-8 bytes and no control characters. Clear the name to use the default.",
   "routing.save_progress": "Saved {0} of {1} edits. {2}",
+  "routing.save_unknown": "Could not verify which changes were saved on the device. Your edits are still here.",
   "routing.save_first": "Save your changes before adding or deleting a fingerprint.",
   "routing.discard_title": "Discard fingerprint edits?",
   "routing.discard_changes": "Refreshing will reload the settings saved on the device.",

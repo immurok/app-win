@@ -350,8 +350,8 @@ public partial class DevicePage : Page
             if (!MessageDialog.Confirm(Window.GetWindow(this), T("routing.hosts"), confirmation,
                     action == RoutingAction.Unlink ? MessageKind.Danger : MessageKind.Info))
                 return;
-            string? reply = FpAuthDialog.Run(Window.GetWindow(this), prompt,
-                () => AppServices.Pipe.ChangeRoutingAsync(status.Revision, action, slot));
+            string? reply = FpAuthDialog.RunCancellable(Window.GetWindow(this), prompt,
+                ct => AppServices.Pipe.ChangeRoutingAsync(status.Revision, action, slot, ct: ct));
             await RefreshAsync();
             string result = reply == IpcProtocol.Ok && action == RoutingAction.AddHost
                 ? T("routing.pairing_window") : FingerprintPage.RoutingResult(reply);

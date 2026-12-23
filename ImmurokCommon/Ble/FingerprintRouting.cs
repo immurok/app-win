@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Linq;
 using System.Text;
 
 namespace ImmurokCommon.Ble;
@@ -30,8 +31,9 @@ public static class FingerprintRouting
             return null;
         try
         {
+            string name = StrictUtf8.GetString(data[5..]);
             return new FingerprintRoute(BinaryPrimitives.ReadUInt16LittleEndian(data[1..]),
-                data[3], StrictUtf8.GetString(data[5..]));
+                data[3], new string(name.Where(character => !char.IsControl(character)).ToArray()));
         }
         catch (DecoderFallbackException) { return null; }
     }
@@ -41,7 +43,7 @@ public static class FingerprintRouting
         try
         {
             byte[] utf8 = StrictUtf8.GetBytes(name);
-            return utf8.Length <= MaxNameBytes && !utf8.Any(b => b < 32 || b == 127) ? utf8 : null;
+            return utf8.Length <= MaxNameBytes && !name.Any(char.IsControl) ? utf8 : null;
         }
         catch (EncoderFallbackException) { return null; }
     }
@@ -68,9 +70,7 @@ public static class FingerprintRouting
     private static bool IsValidName(ReadOnlySpan<byte> data)
     {
         if (data.Length > MaxNameBytes) return false;
-        foreach (byte b in data)
-            if (b < 32 || b == 127) return false;
-        try { StrictUtf8.GetCharCount(data); return true; }
+        try { return !StrictUtf8.GetString(data).Any(char.IsControl); }
         catch (DecoderFallbackException) { return false; }
     }
 }

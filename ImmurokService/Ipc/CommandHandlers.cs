@@ -155,7 +155,7 @@ public sealed class CommandHandlers
 
         if (!_ble.IsConnected) return IpcProtocol.ErrNotConnected;
         _log.LogInformation("{Key}：要求设备指纹确认", key);
-        var outcome = await _ble.AuthenticateDetailedAsync().ConfigureAwait(false);
+        var outcome = await _ble.ConfirmCredentialChangeAsync(ct).ConfigureAwait(false);
         switch (outcome)
         {
             case BleManager.GateOutcome.Ok:

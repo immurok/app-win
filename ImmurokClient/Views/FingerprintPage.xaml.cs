@@ -59,14 +59,15 @@ public partial class FingerprintPage : Page
         if (!HasEdits) await RefreshAsync();
     }
 
-    private async Task RefreshAsync(bool poll = false)
+    private async Task<bool> RefreshAsync(bool poll = false, bool requireRouting = false)
     {
-        if (_refreshing) return;
+        if (_refreshing) return false;
         _refreshing = true;
         try
         {
             RoutingStatus? routing = await AppServices.Pipe.RoutingStatusAsync();
-            if (poll && (HasEdits || routing == _routing)) return;
+            if (poll && (HasEdits || routing == _routing)) return false;
+            if (routing is null && requireRouting) return false;
 
             if (!poll) await PairBanner.RefreshAsync();
             int bitmap;
@@ -82,9 +83,11 @@ public partial class FingerprintPage : Page
                     {
                         // A writer changed the revision while we fetched the rows.
                         // Keep the previous view and retry on the next poll.
-                        return;
+                        return false;
                     }
                 }
+                if (requireRouting && await AppServices.Pipe.RoutingStatusAsync() != routing)
+                    return false;
             }
             else
             {
@@ -99,13 +102,13 @@ public partial class FingerprintPage : Page
                     _routing = null;
                     _editors.Clear();
                     UpdateSaveButton();
-                    return;
+                    return false;
                 }
                 string[] parts = reply.Split(IpcProtocol.Sep);
                 bitmap = parts.Length >= 2 && int.TryParse(parts[1], out int bits) ? bits : 0;
             }
 
-            if (poll && HasEdits) return;
+            if (poll && HasEdits) return false;
             _routing = routing;
             _editors.Clear();
             SwitchCard.Visibility = routing.HasValue ? Visibility.Collapsed : Visibility.Visible;
@@ -126,6 +129,7 @@ public partial class FingerprintPage : Page
             _switchEnrolled = (bitmap & (1 << SwitchSlot)) != 0;
             SwitchState.Text = _switchEnrolled ? T("msg.fp.switch_enrolled") : T("msg.fp.switch_none");
             SwitchBtn.Content = _switchEnrolled ? T("msg.fp.switch_delete") : T("fp.switch.enroll");
+            return true;
         }
         finally
         {
@@ -224,13 +228,17 @@ public partial class FingerprintPage : Page
         System.Windows.Automation.AutomationProperties.SetName(name, T("routing.name"));
 
         var host = new ComboBox { MinWidth = 112, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
-        host.Items.Add(T("routing.unassigned"));
+        host.Items.Add(new ComboBoxItem { Content = T("routing.unassigned") });
         for (int i = 1; i <= 2; i++)
         {
             int bit = 1 << (i - 1);
             string key = (_routing?.Hosts & bit) == 0 ? "routing.pc_empty"
                 : (_routing?.Dormant & bit) != 0 ? "routing.pc_dormant" : "routing.pc";
-            host.Items.Add(T(key, i));
+            host.Items.Add(new ComboBoxItem
+            {
+                Content = T(key, i),
+                IsEnabled = (_routing?.Hosts & bit) != 0,
+            });
         }
         host.SelectedIndex = route.Destination;
         System.Windows.Automation.AutomationProperties.SetName(host, T("routing.destination"));
@@ -294,7 +302,6 @@ public partial class FingerprintPage : Page
         _busy = true;
         UpdateSaveButton();
         SlotPanel.IsEnabled = false;
-        int saved = 0;
         string? result = null;
         try
         {
@@ -303,18 +310,37 @@ public partial class FingerprintPage : Page
             {
                 result = change.Action == RoutingAction.Rename
                     ? await AppServices.Pipe.ChangeRoutingAsync(revision, change.Action, change.Slot, change.Value)
-                    : FpAuthDialog.Run(Window.GetWindow(this), T("routing.confirm_destination"),
-                        () => AppServices.Pipe.ChangeRoutingAsync(revision, change.Action, change.Slot, change.Value));
+                    : FpAuthDialog.RunCancellable(Window.GetWindow(this), T("routing.confirm_destination"),
+                        ct => AppServices.Pipe.ChangeRoutingAsync(revision, change.Action, change.Slot, change.Value, ct));
                 if (result != IpcProtocol.Ok) break;
-                saved++;
                 // Each accepted firmware write advances the revision once.
                 // Using that exact successor rejects intervening writes from the other PC.
                 revision = unchecked((ushort)(revision + 1));
             }
-            DiscardEdits();
-            await RefreshAsync();
+            if (!await RefreshAsync(requireRouting: true) && !await RefreshAsync(requireRouting: true))
+            {
+                StatusText.Text = T("routing.save_unknown");
+                return;
+            }
+            int saved = 0;
+            foreach (var change in changes)
+            {
+                RouteEditor? editor = _editors.Find(row => row.Slot == change.Slot);
+                if (editor is null) continue;
+                if (change.Action == RoutingAction.Rename)
+                {
+                    string name = System.Text.Encoding.UTF8.GetString(change.Value);
+                    if (editor.Route.Name == name) saved++;
+                    else editor.Name.Text = name;
+                }
+                else if (editor.Route.Destination == change.Value[0])
+                    saved++;
+                else
+                    editor.Host.SelectedIndex = change.Value[0];
+            }
             StatusText.Text = saved == changes.Count ? T("routing.saved")
-                : T("routing.save_progress", saved, changes.Count, RoutingResult(result));
+                : T("routing.save_progress", saved, changes.Count,
+                    result == IpcProtocol.Ok ? T("routing.stale") : RoutingResult(result));
         }
         finally
         {
