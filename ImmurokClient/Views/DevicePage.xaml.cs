@@ -1,13 +1,16 @@
 ﻿using System;
 using System.Globalization;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Threading;
 using ImmurokClient.Helpers;
 using ImmurokClient.Localization;
 using ImmurokClient.Services;
 using ImmurokCommon.Protocol;
+using ImmurokCommon.Ble;
 
 namespace ImmurokClient.Views;
 
@@ -16,6 +19,10 @@ public partial class DevicePage : Page
     private static string T(string k, params object[] a) => Loc.Instance.T(k, a);
 
     private byte _activeSlot;
+    private RoutingStatus? _routing;
+    private bool _changingHost;
+    private bool _checkingHosts;
+    private readonly DispatcherTimer _hostPoll = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _connected;
 
     /// <summary>INFO 里的固件版本，决定点版本行时发不发 CONNPARAMS（1.7.2 起才有）。</summary>
@@ -57,11 +64,24 @@ public partial class DevicePage : Page
     public DevicePage()
     {
         InitializeComponent();
+        _hostPoll.Tick += async (_, _) =>
+        {
+            if (!IsVisible || _changingHost || _checkingHosts || _routing is null) return;
+            _checkingHosts = true;
+            try
+            {
+                RoutingStatus? fresh = await AppServices.Pipe.RoutingStatusAsync();
+                if (IsLoaded && !_changingHost && fresh is { } status && status != _routing)
+                    await RefreshDualHostAsync(_connected, _paired);
+            }
+            finally { _checkingHosts = false; }
+        };
         Loaded += async (_, _) =>
         {
             Loc.Instance.LanguageChanged -= OnLanguageChanged;
             Loc.Instance.LanguageChanged += OnLanguageChanged;
             await RefreshAsync();
+            if (IsLoaded) _hostPoll.Start();
             if (FocusPairingOnLoad)
             {
                 FocusPairingOnLoad = false;
@@ -69,7 +89,11 @@ public partial class DevicePage : Page
                 PairBtn.Focus();
             }
         };
-        Unloaded += (_, _) => Loc.Instance.LanguageChanged -= OnLanguageChanged;
+        Unloaded += (_, _) =>
+        {
+            _hostPoll.Stop();
+            Loc.Instance.LanguageChanged -= OnLanguageChanged;
+        };
     }
 
     private async void OnLanguageChanged() => await RefreshAsync();
@@ -168,6 +192,8 @@ public partial class DevicePage : Page
     private async Task RefreshDualHostAsync(bool connected, bool paired)
     {
         DualHostCard.Visibility = Visibility.Collapsed;
+        RestoreActions.Children.Clear();
+        _routing = null;
 
         // 设备不在身边、但本机仍有绑定：仍要给出「解绑本机」入口（只清本地绑定数据），
         // 否则用户无法改配新设备。槽位状态要查设备，此时未知，隐藏槽位行。
@@ -233,6 +259,13 @@ public partial class DevicePage : Page
             if (slot1) Slot1ActionBtn.Visibility = Visibility.Collapsed;
             if (slot2) Slot2ActionBtn.Visibility = Visibility.Collapsed;
         }
+        _routing = _bindingValid && !_keyMismatch ? await AppServices.Pipe.RoutingStatusAsync() : null;
+        if (_routing is { } routes)
+        {
+            DualHostCard.Description = T("routing.hosts_desc");
+            ConfigureManagedHost(Slot1ActionBtn, 1, routes);
+            ConfigureManagedHost(Slot2ActionBtn, 2, routes);
+        }
         UpdateSlotReveal();
 
         // 按设备上的实际占用情况说清楚这次配对要做什么：
@@ -257,6 +290,74 @@ public partial class DevicePage : Page
         ApplyPairCard();
 
         DualHostCard.Visibility = Visibility.Visible;
+    }
+
+    private void ConfigureManagedHost(Wpf.Ui.Controls.Button button, byte slot, RoutingStatus status)
+    {
+        int bit = 1 << (slot - 1);
+        bool occupied = (status.Hosts & bit) != 0;
+        button.Visibility = Visibility.Visible;
+        button.IsEnabled = !occupied || status.Hosts == 3;
+        button.Content = T(occupied ? (slot == _activeSlot ? "device.unbind.self" : "device.unbind.other")
+            : "routing.add_host", slot);
+        button.Tag = $"{(occupied ? "managed-unlink" : "managed-add")}:{slot}";
+        if (occupied && (status.Dormant & bit) != 0)
+        {
+            var restore = new Wpf.Ui.Controls.Button
+            {
+                Content = T("routing.restore", slot), Margin = new Thickness(0, 0, 8, 0),
+            };
+            restore.Click += async (_, _) => await ChangeHostAsync(RoutingAction.Restore, slot);
+            RestoreActions.Children.Add(restore);
+        }
+    }
+
+    private async Task ChangeHostAsync(RoutingAction action, byte slot)
+    {
+        if (_changingHost || _routing is not { } status) return;
+        string prompt = T(action switch
+        {
+            RoutingAction.AddHost => "routing.confirm_add",
+            RoutingAction.Unlink => "routing.confirm_unlink",
+            _ => "routing.confirm_restore",
+        }, slot);
+
+        _changingHost = true;
+        try
+        {
+            string confirmation = prompt;
+            if (action == RoutingAction.Restore)
+            {
+                var affected = new List<string>();
+                for (byte finger = 0; finger < FingerprintRouting.SlotCount; finger++)
+                {
+                    if ((status.Fingers & (1 << finger)) == 0) continue;
+                    if (await AppServices.Pipe.FingerprintRouteAsync(finger) is not { } route ||
+                        route.Revision != status.Revision)
+                    {
+                        await RefreshAsync();
+                        SetDualHint(T("routing.stale"));
+                        return;
+                    }
+                    if (route.Destination == slot)
+                        affected.Add(string.IsNullOrEmpty(route.Name) ? T("msg.fp.slot", finger) : route.Name);
+                }
+                confirmation += "\n\n" + T("routing.restore_affected",
+                    affected.Count == 0 ? T("routing.none") : string.Join(", ", affected));
+            }
+            if (!MessageDialog.Confirm(Window.GetWindow(this), T("routing.hosts"), confirmation,
+                    action == RoutingAction.Unlink ? MessageKind.Danger : MessageKind.Info))
+                return;
+            string? reply = FpAuthDialog.Run(Window.GetWindow(this), prompt,
+                () => AppServices.Pipe.ChangeRoutingAsync(status.Revision, action, slot));
+            await RefreshAsync();
+            string result = reply == IpcProtocol.Ok && action == RoutingAction.AddHost
+                ? T("routing.pairing_window") : FingerprintPage.RoutingResult(reply);
+            SetDualHint(result);
+            if (reply == IpcProtocol.Ok && action == RoutingAction.AddHost)
+                MessageDialog.Inform(Window.GetWindow(this), T("routing.hosts"), result);
+        }
+        finally { _changingHost = false; }
     }
 
     /// <summary>
@@ -315,7 +416,7 @@ public partial class DevicePage : Page
     }
 
     private static bool IsPairAction(Wpf.Ui.Controls.Button btn)
-        => (btn.Tag as string)?.StartsWith("pair:") == true;
+        => btn.Tag is string tag && (tag.StartsWith("pair:") || tag.StartsWith("managed-"));
 
     /// <summary>槽位行内的按钮：按 Tag 里的「动作:槽号」分派到配对 / 解绑本机 / 解绑另一台。</summary>
     private async void OnSlotActionClick(object sender, RoutedEventArgs e)
@@ -325,6 +426,8 @@ public partial class DevicePage : Page
         string[] t = tag.Split(':');
         if (t.Length < 2 || !byte.TryParse(t[1], out byte slot)) return;
 
+        if (t[0] == "managed-add") { await ChangeHostAsync(RoutingAction.AddHost, slot); return; }
+        if (t[0] == "managed-unlink") { await ChangeHostAsync(RoutingAction.Unlink, slot); return; }
         if (t[0] == "pair") { await PairAsync(); return; }
         if (slot == _activeSlot) await UnbindSelfAsync();
         else await UnbindOtherAsync(slot);

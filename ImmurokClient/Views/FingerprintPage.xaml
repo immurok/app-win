@@ -34,7 +34,7 @@
 
                 <!-- 切换指纹：录入 / 删除在标题行右侧，当前状态另起一行
                      （状态也挤在右侧的话，长按钮文案会把左边的说明压成窄窄一条） -->
-                <c:SettingCard Icon="ArrowSwap24" Title="{loc:Tr fp.switch}" Description="{loc:Tr fp.switch.desc}">
+                <c:SettingCard x:Name="SwitchCard" Icon="ArrowSwap24" Title="{loc:Tr fp.switch}" Description="{loc:Tr fp.switch.desc}">
                     <c:SettingCard.Action>
                         <ui:Button x:Name="SwitchBtn" Content="{loc:Tr fp.switch.enroll}" MinWidth="84" Click="OnSwitchClick" />
                     </c:SettingCard.Action>

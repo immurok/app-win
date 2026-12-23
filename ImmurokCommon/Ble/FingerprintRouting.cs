@@ -1,0 +1,76 @@
+using System.Buffers.Binary;
+using System.Text;
+
+namespace ImmurokCommon.Ble;
+
+public enum RoutingAction : byte { Destination, Rename, Restore, AddHost, Unlink }
+
+public readonly record struct RoutingStatus(ushort Revision, byte Hosts, byte Dormant, byte Fingers);
+public readonly record struct FingerprintRoute(ushort Revision, byte Destination, string Name);
+
+public static class FingerprintRouting
+{
+    public const byte StatusIndex = 0xff;
+    public const byte SlotCount = 5;
+    public const int MaxNameBytes = 24;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    public static RoutingStatus? ParseStatus(ReadOnlySpan<byte> data)
+    {
+        if (data.Length != 6 || data[0] != 0 || (data[3] | data[4]) > 3)
+            return null;
+        return new RoutingStatus(BinaryPrimitives.ReadUInt16LittleEndian(data[1..]),
+            data[3], data[4], (byte)(data[5] & 31));
+    }
+
+    public static FingerprintRoute? ParseRoute(ReadOnlySpan<byte> data)
+    {
+        if (data.Length < 5 || data[0] != 0 || data[3] > 2 ||
+            data[4] > MaxNameBytes || data.Length != 5 + data[4])
+            return null;
+        try
+        {
+            return new FingerprintRoute(BinaryPrimitives.ReadUInt16LittleEndian(data[1..]),
+                data[3], StrictUtf8.GetString(data[5..]));
+        }
+        catch (DecoderFallbackException) { return null; }
+    }
+
+    public static byte[]? EncodeName(string name)
+    {
+        try
+        {
+            byte[] utf8 = StrictUtf8.GetBytes(name);
+            return utf8.Length <= MaxNameBytes && !utf8.Any(b => b < 32 || b == 127) ? utf8 : null;
+        }
+        catch (EncoderFallbackException) { return null; }
+    }
+
+    public static byte[]? EncodeChange(ushort revision, RoutingAction action, byte index, ReadOnlySpan<byte> value)
+    {
+        bool valid = action switch
+        {
+            RoutingAction.Destination => index < SlotCount && value.Length == 1 && value[0] <= 2,
+            RoutingAction.Rename => index < SlotCount && IsValidName(value),
+            RoutingAction.Restore or RoutingAction.AddHost or RoutingAction.Unlink =>
+                index is 1 or 2 && value.IsEmpty,
+            _ => false,
+        };
+        if (!valid) return null;
+        byte[] data = new byte[4 + value.Length];
+        BinaryPrimitives.WriteUInt16LittleEndian(data, revision);
+        data[2] = (byte)action;
+        data[3] = index;
+        value.CopyTo(data.AsSpan(4));
+        return data;
+    }
+
+    private static bool IsValidName(ReadOnlySpan<byte> data)
+    {
+        if (data.Length > MaxNameBytes) return false;
+        foreach (byte b in data)
+            if (b < 32 || b == 127) return false;
+        try { StrictUtf8.GetCharCount(data); return true; }
+        catch (DecoderFallbackException) { return false; }
+    }
+}

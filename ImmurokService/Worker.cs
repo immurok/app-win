@@ -99,6 +99,7 @@ public sealed class Worker : BackgroundService
         _dataDir.Apply();   // 数据目录 ACL 对账（安装包也设，谁先到都行）
 
         _ble.SignedFingerprintMatched += OnSignedFingerprintMatched;
+        _ble.SignedScreenUnlockMatched += OnSignedScreenUnlockMatched;
         _ble.ConnectionChanged += OnConnectionChanged;
         _ble.LockRequested += OnLockRequested;
         _pipe.Start();
@@ -146,6 +147,7 @@ public sealed class Worker : BackgroundService
         finally
         {
             _ble.SignedFingerprintMatched -= OnSignedFingerprintMatched;
+            _ble.SignedScreenUnlockMatched -= OnSignedScreenUnlockMatched;
             _ble.ConnectionChanged -= OnConnectionChanged;
             _ble.LockRequested -= OnLockRequested;
         }
@@ -156,6 +158,19 @@ public sealed class Worker : BackgroundService
         // 连接后刷新 SSH 身份缓存（若 agent 管道或 WSL 桥在跑）。
         if (connected && (_sshAgent.IsRunning || _wsl.IsRunning))
             _ = _sshAgent.RefreshIdentitiesAsync();
+    }
+
+    private void OnSignedScreenUnlockMatched()
+    {
+        try
+        {
+            if (_session.IsLocked())
+                TryUnlock();
+        }
+        catch (Exception ex)
+        {
+            _log.LogError(ex, "Screen-only fingerprint unlock failed");
+        }
     }
 
     private void OnSignedFingerprintMatched(ushort pageId)

@@ -2,6 +2,8 @@ using System;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Threading;
+using ImmurokCommon.Ble;
 using ImmurokClient.Helpers;
 using ImmurokClient.Localization;
 using ImmurokClient.Services;
@@ -16,67 +18,102 @@ public partial class FingerprintPage : Page
     private const int AuthSlotCount = 5; // 认证槽 0–4
     private const byte SwitchSlot = 5;   // 切换指纹槽
     private bool _busy;
+    private bool _refreshing;
+    private RoutingStatus? _routing;
+    private readonly DispatcherTimer _routePoll = new() { Interval = TimeSpan.FromSeconds(2) };
     private bool _switchEnrolled;
     private int _enrolledCount; // 已登记的认证指纹数（>0 时录入前需先用旧指纹验证）
 
     public FingerprintPage()
     {
         InitializeComponent();
+        _routePoll.Tick += async (_, _) =>
+        {
+            if (IsVisible && !_busy) await RefreshAsync(poll: true);
+        };
         Loaded += async (_, _) =>
         {
             Loc.Instance.LanguageChanged -= OnLanguageChanged;
             Loc.Instance.LanguageChanged += OnLanguageChanged;
             await RefreshAsync();
+            if (IsLoaded) _routePoll.Start();
         };
-        Unloaded += (_, _) => Loc.Instance.LanguageChanged -= OnLanguageChanged;
+        Unloaded += (_, _) =>
+        {
+            _routePoll.Stop();
+            _routing = null;
+            Loc.Instance.LanguageChanged -= OnLanguageChanged;
+        };
     }
 
     private async void OnLanguageChanged() => await RefreshAsync();
 
-    private async Task RefreshAsync()
+    private async Task RefreshAsync(bool poll = false)
     {
-        await PairBanner.RefreshAsync();
-
-        string? r = await AppServices.Pipe.FpSlotsAsync();
-        if (r is null)
+        if (_refreshing) return;
+        _refreshing = true;
+        try
         {
-            CountText.Text = T("common.no_service_resp");
-            SlotPanel.ItemsSource = null;
-            SwitchState.Text = "—";
-            return;
-        }
-        if (!r.StartsWith(IpcProtocol.Ok))
-        {
-            CountText.Text = r.Contains("NOT_CONNECTED") ? T("common.dev_disconnected") : T("common.read_fail", r);
-            SlotPanel.ItemsSource = null;
-            SwitchState.Text = "—";
-            return;
-        }
+            RoutingStatus? routing = await AppServices.Pipe.RoutingStatusAsync();
+            if (poll && routing == _routing) return;
 
-        int bitmap = 0;
-        string[] p = r.Split(IpcProtocol.Sep);
-        if (p.Length >= 2) int.TryParse(p[1], out bitmap);
+            if (!poll) await PairBanner.RefreshAsync();
+            int bitmap;
+            var routes = new FingerprintRoute?[AuthSlotCount];
+            if (routing is { } status)
+            {
+                bitmap = status.Fingers;
+                for (byte i = 0; i < AuthSlotCount; i++)
+                {
+                    if ((bitmap & (1 << i)) == 0) continue;
+                    routes[i] = await AppServices.Pipe.FingerprintRouteAsync(i);
+                    if (routes[i]?.Revision != status.Revision)
+                    {
+                        // A writer changed the revision while we fetched the rows.
+                        // Keep the previous view and retry on the next poll.
+                        return;
+                    }
+                }
+            }
+            else
+            {
+                string? reply = await AppServices.Pipe.FpSlotsAsync();
+                if (reply is null || !reply.StartsWith(IpcProtocol.Ok))
+                {
+                    CountText.Text = reply is null ? T("common.no_service_resp")
+                        : reply.Contains("NOT_CONNECTED") ? T("common.dev_disconnected")
+                        : T("common.read_fail", reply);
+                    SlotPanel.ItemsSource = null;
+                    SwitchState.Text = "—";
+                    _routing = null;
+                    return;
+                }
+                string[] parts = reply.Split(IpcProtocol.Sep);
+                bitmap = parts.Length >= 2 && int.TryParse(parts[1], out int bits) ? bits : 0;
+            }
 
-        int count = 0;
-        var rows = new System.Collections.Generic.List<UIElement>();
-        for (int i = 0; i < AuthSlotCount; i++)
-        {
-            bool enrolled = (bitmap & (1 << i)) != 0;
-            if (enrolled) count++;
-            rows.Add(BuildRow((byte)i, enrolled));
+            _routing = routing;
+            SwitchCard.Visibility = routing.HasValue ? Visibility.Collapsed : Visibility.Visible;
+            var rows = new System.Collections.Generic.List<UIElement>();
+            int count = 0;
+            for (byte i = 0; i < AuthSlotCount; i++)
+            {
+                bool enrolled = (bitmap & (1 << i)) != 0;
+                if (enrolled) count++;
+                rows.Add(BuildRow(i, enrolled, routes[i]));
+            }
+            _enrolledCount = count;
+            CountText.Text = T("msg.fp.count", count, AuthSlotCount);
+            SlotPanel.ItemsSource = rows;
+            _switchEnrolled = (bitmap & (1 << SwitchSlot)) != 0;
+            SwitchState.Text = _switchEnrolled ? T("msg.fp.switch_enrolled") : T("msg.fp.switch_none");
+            SwitchBtn.Content = _switchEnrolled ? T("msg.fp.switch_delete") : T("fp.switch.enroll");
         }
-        _enrolledCount = count;
-        CountText.Text = T("msg.fp.count", count, AuthSlotCount);
-        SlotPanel.ItemsSource = rows;
-
-        // 切换指纹（bit 5）
-        _switchEnrolled = (bitmap & (1 << SwitchSlot)) != 0;
-        SwitchState.Text = _switchEnrolled ? T("msg.fp.switch_enrolled") : T("msg.fp.switch_none");
-        SwitchBtn.Content = _switchEnrolled ? T("msg.fp.switch_delete") : T("fp.switch.enroll");
+        finally { _refreshing = false; }
     }
 
     /// <summary>一行一个槽位：左侧状态图标 + 槽位名 + 状态，操作按钮靠右对齐。</summary>
-    private UIElement BuildRow(byte slot, bool enrolled)
+    private UIElement BuildRow(byte slot, bool enrolled, FingerprintRoute? route)
     {
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -108,8 +145,9 @@ public partial class FingerprintPage : Page
         state.TextWrapping = TextWrapping.NoWrap;
         state.TextTrimming = TextTrimming.CharacterEllipsis;
         state.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(state, 2);
-        grid.Children.Add(state);
+        UIElement detail = route is { } configured ? BuildRouteEditor(slot, configured) : state;
+        Grid.SetColumn(detail, 2);
+        grid.Children.Add(detail);
 
         var btn = new Wpf.Ui.Controls.Button
         {
@@ -125,6 +163,78 @@ public partial class FingerprintPage : Page
 
         return Ui.Row(grid);
     }
+
+    private UIElement BuildRouteEditor(byte slot, FingerprintRoute route)
+    {
+        var name = new TextBox
+        {
+            Text = route.Name, MinWidth = 100, MaxWidth = 200,
+            ToolTip = T("routing.name_hint"), Margin = new Thickness(0, 0, 6, 4),
+        };
+        System.Windows.Automation.AutomationProperties.SetName(name, T("routing.name"));
+        var rename = new Wpf.Ui.Controls.Button
+        {
+            Content = T("routing.save_name"), Margin = new Thickness(0, 0, 8, 4),
+        };
+        rename.Click += async (_, _) =>
+        {
+            if (FingerprintRouting.EncodeName(name.Text) is not { } value)
+            {
+                StatusText.Text = T("routing.name_hint");
+                return;
+            }
+            await SaveRouteAsync(route.Revision, RoutingAction.Rename, slot, value);
+        };
+
+        var host = new ComboBox { MinWidth = 115, Margin = new Thickness(0, 0, 6, 4) };
+        host.Items.Add(T("routing.unassigned"));
+        for (int i = 1; i <= 2; i++)
+        {
+            int bit = 1 << (i - 1);
+            string key = (_routing?.Hosts & bit) == 0 ? "routing.pc_empty"
+                : (_routing?.Dormant & bit) != 0 ? "routing.pc_dormant" : "routing.pc";
+            host.Items.Add(T(key, i));
+        }
+        host.SelectedIndex = route.Destination;
+        host.SelectionChanged += async (_, _) =>
+        {
+            if (_busy || host.SelectedIndex < 0 || host.SelectedIndex == route.Destination) return;
+            if (!await SaveRouteAsync(route.Revision, RoutingAction.Destination, slot, [(byte)host.SelectedIndex]))
+            {
+                _busy = true;
+                host.SelectedIndex = route.Destination;
+                _busy = false;
+            }
+        };
+        System.Windows.Automation.AutomationProperties.SetName(host, T("routing.destination"));
+        return new WrapPanel { Children = { name, rename, host } };
+    }
+
+    private async Task<bool> SaveRouteAsync(ushort revision, RoutingAction action, byte slot, byte[] value)
+    {
+        if (_busy) return false;
+        _busy = true;
+        try
+        {
+            string? result = action == RoutingAction.Rename
+                ? await AppServices.Pipe.ChangeRoutingAsync(revision, action, slot, value)
+                : FpAuthDialog.Run(Window.GetWindow(this), T("routing.confirm_destination"),
+                    () => AppServices.Pipe.ChangeRoutingAsync(revision, action, slot, value));
+            await RefreshAsync();
+            StatusText.Text = RoutingResult(result);
+            return result == IpcProtocol.Ok;
+        }
+        finally { _busy = false; }
+    }
+
+    internal static string RoutingResult(string? result) => result switch
+    {
+        IpcProtocol.Ok => T("routing.saved"),
+        "ERROR:STALE" => T("routing.stale"),
+        "ERROR:BUSY" => T("routing.busy"),
+        null or "ERROR:TIMEOUT" => T("routing.incomplete"),
+        _ => T("routing.failed", result),
+    };
 
     // ---- 认证指纹 ----
 
