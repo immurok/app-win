@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,6 +19,11 @@ public partial class FingerprintPage : Page
 
     private const int AuthSlotCount = 5; // 认证槽 0–4
     private const byte SwitchSlot = 5;   // 切换指纹槽
+    private sealed record RouteEditor(byte Slot, FingerprintRoute Route, string DisplayName, TextBox Name, ComboBox Host);
+    private readonly List<RouteEditor> _editors = [];
+    private bool HasEdits => _editors.Any(editor =>
+        editor.Name.Text != editor.DisplayName || editor.Host.SelectedIndex != editor.Route.Destination);
+
     private bool _busy;
     private bool _refreshing;
     private RoutingStatus? _routing;
@@ -29,7 +36,7 @@ public partial class FingerprintPage : Page
         InitializeComponent();
         _routePoll.Tick += async (_, _) =>
         {
-            if (IsVisible && !_busy) await RefreshAsync(poll: true);
+            if (IsVisible && !_busy && !HasEdits) await RefreshAsync(poll: true);
         };
         Loaded += async (_, _) =>
         {
@@ -42,11 +49,15 @@ public partial class FingerprintPage : Page
         {
             _routePoll.Stop();
             _routing = null;
+            _editors.Clear();
             Loc.Instance.LanguageChanged -= OnLanguageChanged;
         };
     }
 
-    private async void OnLanguageChanged() => await RefreshAsync();
+    private async void OnLanguageChanged()
+    {
+        if (!HasEdits) await RefreshAsync();
+    }
 
     private async Task RefreshAsync(bool poll = false)
     {
@@ -55,7 +66,7 @@ public partial class FingerprintPage : Page
         try
         {
             RoutingStatus? routing = await AppServices.Pipe.RoutingStatusAsync();
-            if (poll && routing == _routing) return;
+            if (poll && (HasEdits || routing == _routing)) return;
 
             if (!poll) await PairBanner.RefreshAsync();
             int bitmap;
@@ -86,25 +97,41 @@ public partial class FingerprintPage : Page
                     SlotPanel.ItemsSource = null;
                     SwitchState.Text = "—";
                     _routing = null;
+                    _editors.Clear();
+                    UpdateSaveButton();
                     return;
                 }
                 string[] parts = reply.Split(IpcProtocol.Sep);
                 bitmap = parts.Length >= 2 && int.TryParse(parts[1], out int bits) ? bits : 0;
             }
 
+            if (poll && HasEdits) return;
             _routing = routing;
+            _editors.Clear();
             SwitchCard.Visibility = routing.HasValue ? Visibility.Collapsed : Visibility.Visible;
-            var rows = new System.Collections.Generic.List<UIElement>();
+            AuthCard.Description = T(routing.HasValue ? "routing.fingerprint_desc" : "fp.auth.desc");
+            var rows = new List<UIElement>();
             _enrolledCount = System.Numerics.BitOperations.PopCount((uint)(bitmap & 31));
+            byte? freeSlot = null;
             for (byte i = 0; i < AuthSlotCount; i++)
-                rows.Add(BuildRow(i, (bitmap & (1 << i)) != 0, routes[i]));
+            {
+                bool enrolled = (bitmap & (1 << i)) != 0;
+                if (enrolled || !routing.HasValue) rows.Add(BuildRow(i, enrolled, routes[i]));
+                else freeSlot ??= i;
+            }
+            if (freeSlot is { } nextSlot) rows.Add(BuildAddRow(nextSlot));
             CountText.Text = T("msg.fp.count", _enrolledCount, AuthSlotCount);
             SlotPanel.ItemsSource = rows;
+            UpdateSaveButton();
             _switchEnrolled = (bitmap & (1 << SwitchSlot)) != 0;
             SwitchState.Text = _switchEnrolled ? T("msg.fp.switch_enrolled") : T("msg.fp.switch_none");
             SwitchBtn.Content = _switchEnrolled ? T("msg.fp.switch_delete") : T("fp.switch.enroll");
         }
-        finally { _refreshing = false; }
+        finally
+        {
+            _refreshing = false;
+            UpdateSaveButton();
+        }
     }
 
     /// <summary>一行一个槽位：左侧状态图标 + 槽位名 + 状态，操作按钮靠右对齐。</summary>
@@ -123,11 +150,11 @@ public partial class FingerprintPage : Page
             Filled = enrolled,
         };
         icon.SetResourceReference(ForegroundProperty, enrolled ? Ui.Success : Ui.Tertiary);
-        grid.Children.Add(new Viewbox
+        var statusIcon = new Viewbox
         {
             Child = icon, Width = 18, Height = 18,
             Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
 
         var name = Ui.Text(T("msg.fp.slot", slot), "BodyStrong");
         name.TextWrapping = TextWrapping.NoWrap;
@@ -140,9 +167,8 @@ public partial class FingerprintPage : Page
         state.TextWrapping = TextWrapping.NoWrap;
         state.TextTrimming = TextTrimming.CharacterEllipsis;
         state.VerticalAlignment = VerticalAlignment.Center;
-        UIElement detail = route is { } configured ? BuildRouteEditor(slot, configured) : state;
-        Grid.SetColumn(detail, 2);
-        grid.Children.Add(detail);
+        Grid.SetColumn(state, 2);
+        grid.Children.Add(state);
 
         var btn = new Wpf.Ui.Controls.Button
         {
@@ -159,35 +185,45 @@ public partial class FingerprintPage : Page
         }
         if (enrolled) btn.Click += async (_, _) => await DeleteAsync(slot);
         else btn.Click += async (_, _) => await EnrollAsync(slot);
+        if (route is { } configured)
+            return BuildRouteEditor(slot, configured, btn, statusIcon);
+
+        grid.Children.Add(statusIcon);
         Grid.SetColumn(btn, 3);
         grid.Children.Add(btn);
-
         return Ui.Row(grid);
     }
 
-    private UIElement BuildRouteEditor(byte slot, FingerprintRoute route)
+    private UIElement BuildAddRow(byte slot)
     {
+        var add = new Wpf.Ui.Controls.Button
+        {
+            Icon = new Wpf.Ui.Controls.SymbolIcon { Symbol = Wpf.Ui.Controls.SymbolRegular.Add24 },
+            ToolTip = T("routing.add_fingerprint"),
+            Appearance = Wpf.Ui.Controls.ControlAppearance.Secondary,
+        };
+        System.Windows.Automation.AutomationProperties.SetName(add, T("routing.add_fingerprint"));
+        add.Click += async (_, _) => await EnrollAsync(slot);
+        var row = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(add, Dock.Right);
+        row.Children.Add(add);
+        var label = Ui.Text(T("routing.add_fingerprint"), "BodyStrong");
+        label.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(label);
+        return Ui.Row(row);
+    }
+
+    private UIElement BuildRouteEditor(byte slot, FingerprintRoute route, UIElement delete, Viewbox icon)
+    {
+        string displayName = string.IsNullOrEmpty(route.Name) ? T("routing.finger", slot + 1) : route.Name;
         var name = new TextBox
         {
-            Text = route.Name, MinWidth = 100, MaxWidth = 200,
-            ToolTip = T("routing.name_hint"), Margin = new Thickness(0, 0, 6, 4),
+            Text = displayName, MinWidth = 90,
+            ToolTip = T("routing.name_edit_hint"), VerticalAlignment = VerticalAlignment.Center,
         };
         System.Windows.Automation.AutomationProperties.SetName(name, T("routing.name"));
-        var rename = new Wpf.Ui.Controls.Button
-        {
-            Content = T("routing.save_name"), Margin = new Thickness(0, 0, 8, 4),
-        };
-        rename.Click += async (_, _) =>
-        {
-            if (FingerprintRouting.EncodeName(name.Text) is not { } value)
-            {
-                StatusText.Text = T("routing.name_hint");
-                return;
-            }
-            await SaveRouteAsync(route.Revision, RoutingAction.Rename, slot, value);
-        };
 
-        var host = new ComboBox { MinWidth = 115, Margin = new Thickness(0, 0, 6, 4) };
+        var host = new ComboBox { MinWidth = 112, Margin = new Thickness(0, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
         host.Items.Add(T("routing.unassigned"));
         for (int i = 1; i <= 2; i++)
         {
@@ -197,36 +233,99 @@ public partial class FingerprintPage : Page
             host.Items.Add(T(key, i));
         }
         host.SelectedIndex = route.Destination;
-        host.SelectionChanged += async (_, _) =>
-        {
-            if (_busy || host.SelectedIndex < 0 || host.SelectedIndex == route.Destination) return;
-            if (!await SaveRouteAsync(route.Revision, RoutingAction.Destination, slot, [(byte)host.SelectedIndex]))
-            {
-                _busy = true;
-                host.SelectedIndex = route.Destination;
-                _busy = false;
-            }
-        };
         System.Windows.Automation.AutomationProperties.SetName(host, T("routing.destination"));
-        return new WrapPanel { Children = { name, rename, host } };
+
+        _editors.Add(new RouteEditor(slot, route, displayName, name, host));
+        name.TextChanged += (_, _) => UpdateSaveButton();
+        host.SelectionChanged += (_, _) => UpdateSaveButton();
+
+        var main = new DockPanel();
+        DockPanel.SetDock(icon, Dock.Left);
+        main.Children.Add(icon);
+        main.Children.Add(name);
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Children = { host, delete },
+        };
+        return Ui.Row(new ImmurokClient.Controls.AdaptiveRow
+        {
+            MinMainWidth = 120, Gap = 12, StackedGap = 6,
+            Children = { main, actions },
+        });
     }
 
-    private async Task<bool> SaveRouteAsync(ushort revision, RoutingAction action, byte slot, byte[] value)
+    private void UpdateSaveButton()
     {
-        if (_busy) return false;
+        SaveButton.Visibility = _routing.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        SaveButton.IsEnabled = !_busy && !_refreshing && HasEdits;
+    }
+
+    private void DiscardEdits()
+    {
+        foreach (RouteEditor editor in _editors)
+        {
+            editor.Name.Text = editor.DisplayName;
+            editor.Host.SelectedIndex = editor.Route.Destination;
+        }
+    }
+
+    private async void OnSaveClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy || _refreshing || _routing is not { } status || !HasEdits) return;
+
+        var changes = new List<(RoutingAction Action, byte Slot, byte[] Value)>();
+        foreach (RouteEditor editor in _editors)
+        {
+            if (editor.Name.Text != editor.DisplayName)
+            {
+                if (FingerprintRouting.EncodeName(editor.Name.Text) is not { } name)
+                {
+                    StatusText.Text = T("routing.name_edit_hint");
+                    editor.Name.Focus();
+                    return;
+                }
+                changes.Add((RoutingAction.Rename, editor.Slot, name));
+            }
+            if (editor.Host.SelectedIndex >= 0 && editor.Host.SelectedIndex != editor.Route.Destination)
+                changes.Add((RoutingAction.Destination, editor.Slot, [(byte)editor.Host.SelectedIndex]));
+        }
+
         _busy = true;
+        UpdateSaveButton();
+        SlotPanel.IsEnabled = false;
+        int saved = 0;
+        string? result = null;
         try
         {
-            string? result = action == RoutingAction.Rename
-                ? await AppServices.Pipe.ChangeRoutingAsync(revision, action, slot, value)
-                : FpAuthDialog.Run(Window.GetWindow(this), T("routing.confirm_destination"),
-                    () => AppServices.Pipe.ChangeRoutingAsync(revision, action, slot, value));
+            ushort revision = status.Revision;
+            foreach (var change in changes)
+            {
+                result = change.Action == RoutingAction.Rename
+                    ? await AppServices.Pipe.ChangeRoutingAsync(revision, change.Action, change.Slot, change.Value)
+                    : FpAuthDialog.Run(Window.GetWindow(this), T("routing.confirm_destination"),
+                        () => AppServices.Pipe.ChangeRoutingAsync(revision, change.Action, change.Slot, change.Value));
+                if (result != IpcProtocol.Ok) break;
+                saved++;
+                // Each accepted firmware write advances the revision once.
+                // Using that exact successor rejects intervening writes from the other PC.
+                revision = unchecked((ushort)(revision + 1));
+            }
+            DiscardEdits();
             await RefreshAsync();
-            StatusText.Text = RoutingResult(result);
-            return result == IpcProtocol.Ok;
+            StatusText.Text = saved == changes.Count ? T("routing.saved")
+                : T("routing.save_progress", saved, changes.Count, RoutingResult(result));
         }
-        finally { _busy = false; }
+        finally
+        {
+            SlotPanel.IsEnabled = true;
+            _busy = false;
+            UpdateSaveButton();
+        }
     }
+
+    private bool ConfirmDiscardEdits() => !HasEdits || MessageDialog.Confirm(
+        Window.GetWindow(this), T("routing.discard_title"), T("routing.discard_changes"), MessageKind.Info);
 
     internal static string RoutingResult(string? result) => result switch
     {
@@ -241,7 +340,11 @@ public partial class FingerprintPage : Page
 
     private async Task EnrollAsync(byte slot)
     {
-        if (_busy) return;
+        if (_busy || HasEdits)
+        {
+            if (HasEdits) StatusText.Text = T("routing.save_first");
+            return;
+        }
         if (!await PairingGuard.EnsurePairedAsync(Window.GetWindow(this))) return;
 
         // 设备上已有指纹时，固件会先要求用「已登记的手指」验证一次，通过后才开始采集新指纹。
@@ -278,7 +381,11 @@ public partial class FingerprintPage : Page
 
     private async Task DeleteAsync(byte slot)
     {
-        if (_busy) return;
+        if (_busy || HasEdits)
+        {
+            if (HasEdits) StatusText.Text = T("routing.save_first");
+            return;
+        }
         if (!await PairingGuard.EnsurePairedAsync(Window.GetWindow(this))) return;
         _busy = true;
         try
@@ -348,5 +455,10 @@ public partial class FingerprintPage : Page
         finally { _busy = false; }
     }
 
-    private async void OnRefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
+    private async void OnRefreshClick(object sender, RoutedEventArgs e)
+    {
+        if (_busy || _refreshing || !ConfirmDiscardEdits()) return;
+        DiscardEdits();
+        await RefreshAsync();
+    }
 }
