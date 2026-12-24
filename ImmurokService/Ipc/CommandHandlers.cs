@@ -155,7 +155,7 @@ public sealed class CommandHandlers
 
         if (!_ble.IsConnected) return IpcProtocol.ErrNotConnected;
         _log.LogInformation("{Key}：要求设备指纹确认", key);
-        var outcome = await _ble.AuthenticateDetailedAsync().ConfigureAwait(false);
+        var outcome = await _ble.ConfirmCredentialChangeAsync(ct).ConfigureAwait(false);
         switch (outcome)
         {
             case BleManager.GateOutcome.Ok:
@@ -189,7 +189,7 @@ public sealed class CommandHandlers
                 IpcProtocol.Status => HandleStatus(),
                 IpcProtocol.Info   => await HandleInfoAsync(),
                 IpcProtocol.ConnParams => await HandleConnParamsAsync(),
-                IpcProtocol.Fp     => await HandleFpAsync(parts, ct),
+                IpcProtocol.Fp     => await HandleFpAsync(parts, caller, ct),
                 IpcProtocol.Pair   => await HandlePairAsync(parts, caller, ct),
                 IpcProtocol.Slot   => await HandleSlotAsync(parts),
                 IpcProtocol.Key    => await HandleKeyAsync(parts, caller),
@@ -201,7 +201,7 @@ public sealed class CommandHandlers
                 TestVerb => await HandleTestAsync(parts),
 #endif
                 // 取消进行中的指纹门：不做连接检查，尽力而为（客户端认证弹窗点取消时用）。
-                IpcProtocol.CancelGate => await HandleCancelGateAsync(),
+                IpcProtocol.CancelGate => DenyIfNotOwner(caller, "CANCELGATE", out string cancelDeny) ? cancelDeny : await HandleCancelGateAsync(),
                 // 功能开关：不要求设备在线（纯本地设置）。
                 IpcProtocol.Feature => await HandleFeatureAsync(parts),
                 // 指纹注入信号长轮询：挂起等信号或超时，客户端零空转。
@@ -436,13 +436,51 @@ public sealed class CommandHandlers
         return $"{IpcProtocol.Ok}:{(paired ? 1 : 0)}:{battery ?? -1}:{fw ?? "-"}:{fpCount}";
     }
 
-    private async Task<string> HandleFpAsync(string[] parts, CancellationToken ct)
+    private async Task<string> HandleFpAsync(string[] parts, CallerIdentity? caller, CancellationToken ct)
     {
         if (parts.Length < 2) return IpcProtocol.ErrInvalidFormat;
         if (!_ble.IsConnected) return IpcProtocol.ErrNotConnected;
 
         switch (parts[1])
         {
+            case "ROUTING":
+            {
+                if (DenyIfNotOwner(caller, "FP:ROUTING", out string deny)) return deny;
+                if (parts.Length != 3 || !byte.TryParse(parts[2], out byte index) ||
+                    (index >= FingerprintRouting.SlotCount && index != FingerprintRouting.StatusIndex))
+                    return IpcProtocol.ErrInvalidFormat;
+                byte[]? frame = await _ble.ReadRoutingAsync(index, ct);
+                if (index == FingerprintRouting.StatusIndex && FingerprintRouting.IsLegacyStatusResponse(frame))
+                    return "ERROR:UNSUPPORTED";
+                if (frame is null) return "ERROR:ROUTING_UNAVAILABLE";
+                bool valid = index == FingerprintRouting.StatusIndex
+                    ? FingerprintRouting.ParseStatus(frame) is not null
+                    : FingerprintRouting.ParseRoute(frame) is not null;
+                return valid ? $"OK:{Convert.ToBase64String(frame)}" : IpcProtocol.Error;
+            }
+            case "ROUTESET":
+            {
+                if (DenyIfNotOwner(caller, "FP:ROUTESET", out string deny)) return deny;
+                if (parts.Length != 6 || !ushort.TryParse(parts[2], out ushort revision) ||
+                    !byte.TryParse(parts[3], out byte op) || !byte.TryParse(parts[4], out byte index) ||
+                    parts[5].Length > 32)
+                    return IpcProtocol.ErrInvalidFormat;
+                byte[] value;
+                try { value = Convert.FromBase64String(parts[5]); }
+                catch (FormatException) { return IpcProtocol.ErrInvalidFormat; }
+                var action = (RoutingAction)op;
+                byte[]? payload = FingerprintRouting.EncodeChange(revision, action, index, value);
+                if (payload is null) return IpcProtocol.ErrInvalidFormat;
+                byte? status = await _ble.ChangeRoutingAsync(payload, ct);
+                return status switch
+                {
+                    0 => IpcProtocol.Ok,
+                    0xf6 => "ERROR:STALE",
+                    0xfd => "ERROR:BUSY",
+                    0x06 or null => "ERROR:TIMEOUT",
+                    _ => $"ERROR:ROUTING_{status:X2}",
+                };
+            }
             case IpcProtocol.FpList:
             {
                 List<FingerprintSlot>? slots = await _ble.GetFingerprintListAsync();
@@ -467,7 +505,7 @@ public sealed class CommandHandlers
             {
                 if (parts.Length < 3 || !byte.TryParse(parts[2], out byte slot))
                     return IpcProtocol.ErrInvalidSlot;
-                bool ok = await _ble.DeleteFingerprintAsync(slot);
+                bool ok = await _ble.DeleteFingerprintAsync(slot, ct);
                 return ok ? $"{IpcProtocol.Ok}:DELETED" : IpcProtocol.ErrDeleteFailed;
             }
             case IpcProtocol.FpStatus:
@@ -1111,6 +1149,7 @@ public sealed class CommandHandlers
                 {
                     BleManager.ClearOwnResult.ClearedOnDevice => $"{IpcProtocol.Ok}:DEVICE",
                     BleManager.ClearOwnResult.ClearedLocalOnly => $"{IpcProtocol.Ok}:LOCAL",
+                    BleManager.ClearOwnResult.Unconfirmed => "ERROR:SLOT_CLEAR_UNCONFIRMED",
                     _ => IpcProtocol.Reject,
                 };
             }

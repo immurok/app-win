@@ -172,6 +172,7 @@ public sealed partial class BleManager : IAsyncDisposable
 
     /// <summary>收到并通过 HMAC 验签的签名指纹匹配（0x21）。参数：pageId。</summary>
     public event Action<ushort>? SignedFingerprintMatched;
+    public event Action? SignedScreenUnlockMatched;
 
     /// <summary>
     /// 设备的长按锁屏请求（0x23，手指在传感器上按住 ≥1.6s）。与 0x21 指纹匹配相互独立，
@@ -917,10 +918,13 @@ public sealed partial class BleManager : IAsyncDisposable
         HandleDisconnect();
     }
 
+    private int _connectionGeneration;
+
     private void HandleDisconnect()
     {
         bool was = _connected;
         _connected = false;
+        Interlocked.Increment(ref _connectionGeneration);
         _connectedDeviceId = null;
         _keyCheck = KeyCheck.Unknown; // 下次连上的可能是另一个槽，结论不跨会话
 
@@ -941,7 +945,13 @@ public sealed partial class BleManager : IAsyncDisposable
         }
 
         // 完成所有在途等待，避免悬挂。
-        lock (_pendingLock) { _pendingResponse?.TrySetResult(null); _pendingResponse = null; }
+        lock (_pendingLock)
+        {
+            _pendingResponse?.TrySetResult(null);
+            _pendingResponse = null;
+            _routeGate?.TrySetResult(null);
+            _routeGateArmed = false;
+        }
         _pendingPairPubKey?.TrySetCanceled();
         if (_pendingFpGate is not null) _lastGateFailure = SignFailure.Disconnected;
         _pendingFpGate?.TrySetResult(null);
@@ -986,77 +996,213 @@ public sealed partial class BleManager : IAsyncDisposable
     public async Task<byte[]?> SendCommandAsync(
         ImmurokCommand command, byte[]? payload = null, int timeoutMs = 5000, CancellationToken ct = default)
     {
-        payload ??= Array.Empty<byte>();
-        if (!_connected || _cmdChar is null)
-            return null;
-
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        if (!_connected || link is null) return null;
         await _cmdGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            lock (_pendingLock) { _pendingResponse = tcs; _pendingCommandCode = command; }
+            return generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar)
+                ? await SendCommandLockedAsync(command, payload ?? [], timeoutMs, ct, link).ConfigureAwait(false)
+                : null;
+        }
+        finally { _cmdGate.Release(); }
+    }
 
-            byte[] packet = new byte[2 + payload.Length];
-            packet[0] = (byte)command;
-            packet[1] = (byte)payload.Length;
-            Array.Copy(payload, 0, packet, 2, payload.Length);
+    private async Task<byte[]?> SendCommandLockedAsync(
+        ImmurokCommand command, byte[] payload, int timeoutMs, CancellationToken ct,
+        GattCharacteristic? expectedLink = null)
+    {
+        if (!_connected || _cmdChar is not { } characteristic ||
+            (expectedLink is not null && !ReferenceEquals(expectedLink, characteristic)))
+            return null;
 
-            _log.LogDebug("TX cmd=0x{Cmd:X2} [{Hex}]", (byte)command,
-                IsSecretBearing(command) ? RedactFrame(packet) : Convert.ToHexString(packet));
+        var tcs = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_pendingLock) { _pendingResponse = tcs; _pendingCommandCode = command; }
 
-            // WriteWithResponse 要等对端 ATT ACK。设备执行完命令立刻重启的场景（SLOT_CLEAR
-            // 自清槽、FACTORY_RESET）里这个 ACK 永远不会回来，链路断开时 WinRT 直接抛
-            // OperationCanceledException/COMException，而不是给一个失败的 GattWriteResult。
-            // 让它冒出去会把整条 IPC 请求变成 ERROR，调用方（如 ClearOwnSlotAsync）后面
-            // 「清本地绑定」的收尾就跑不到了——本机于是留着一把设备已经作废的 shared_key。
-            // 本方法对外的契约本就是「超时或断开返回 null」，这里补齐实现。
-            GattWriteResult w;
-            try
+        byte[] packet = new byte[2 + payload.Length];
+        packet[0] = (byte)command;
+        packet[1] = (byte)payload.Length;
+        Array.Copy(payload, 0, packet, 2, payload.Length);
+
+        _log.LogDebug("TX cmd=0x{Cmd:X2} [{Hex}]", (byte)command,
+            IsSecretBearing(command) ? RedactFrame(packet) : Convert.ToHexString(packet));
+
+        // WriteWithResponse 要等对端 ATT ACK。设备执行完命令立刻重启的场景（SLOT_CLEAR
+        // 自清槽、FACTORY_RESET）里这个 ACK 永远不会回来，链路断开时 WinRT 直接抛
+        // OperationCanceledException/COMException，而不是给一个失败的 GattWriteResult。
+        // 让它冒出去会把整条 IPC 请求变成 ERROR，调用方（如 ClearOwnSlotAsync）后面
+        // 「清本地绑定」的收尾就跑不到了——本机于是留着一把设备已经作废的 shared_key。
+        // 本方法对外的契约本就是「超时或断开返回 null」，这里补齐实现。
+        GattWriteResult w;
+        try
+        {
+            w = await Bounded(
+                characteristic.WriteValueWithResultAsync(packet.AsBuffer(), GattWriteOption.WriteWithResponse),
+                WriteTimeoutMs);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning(ex, "写 CMD 0x{Cmd:X2} 时链路中断", (byte)command);
+            lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
+            return null;
+        }
+
+        if (w.Status != GattCommunicationStatus.Success)
+        {
+            _log.LogError("写 CMD 失败: {Status}", w.Status);
+            lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
+            return null;
+        }
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(timeoutMs);
+        try
+        {
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            _log.LogWarning("命令 0x{Cmd:X2} 超时", (byte)command);
+            lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
+
+            // 写成功（设备回了 ATT ACK）却连着几条命令都等不到回包、期间也没收到过任何通知：
+            // 链路是活的但通知订阅丢了（漏掉的断开重连，见 OnConnectionStatusChanged）。重建会话。
+            // 调用方主动取消的不算；指纹门挂着时不拆（设备在等触摸，门自己有超时）。
+            if (!ct.IsCancellationRequested
+                && Interlocked.Increment(ref _rspTimeouts) >= RspTimeoutsBeforeRebuild
+                && _pendingFpGate is null && _connected)
             {
-                w = await Bounded(
-                    _cmdChar.WriteValueWithResultAsync(packet.AsBuffer(), GattWriteOption.WriteWithResponse),
-                    WriteTimeoutMs);
+                _log.LogWarning("连续 {N} 条命令无回包，通知订阅疑已失效，重建会话", RspTimeoutsBeforeRebuild);
+                HandleDisconnect();
             }
-            catch (Exception ex)
-            {
-                _log.LogWarning(ex, "写 CMD 0x{Cmd:X2} 时链路中断", (byte)command);
-                lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
+            return null;
+        }
+    }
+
+    private TaskCompletionSource<byte?>? _routeGate;
+    private bool _routeGateArmed;
+    private bool _managedDeleteGate;
+
+    public async Task<byte[]?> ReadRoutingAsync(byte index, CancellationToken ct)
+    {
+        if (await GetKeyCheckAsync(1500).ConfigureAwait(false) != KeyCheck.Verified)
+            return null;
+        await _cmdGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_keyCheck != KeyCheck.Verified || _pendingFpGate is not null)
                 return null;
+            return await SendCommandLockedAsync(ImmurokCommand.RouteRead, [index], 5000, ct)
+                .ConfigureAwait(false);
+        }
+        finally { _cmdGate.Release(); }
+    }
+
+    public async Task<byte?> ChangeRoutingAsync(byte[] payload, CancellationToken ct)
+        => await RunManagementCommandAsync(ImmurokCommand.RouteWrite, payload, ct).ConfigureAwait(false);
+
+    private async Task<byte?> RunManagementCommandAsync(
+        ImmurokCommand command, byte[] payload, CancellationToken ct, int? expectedGeneration = null)
+    {
+        int generation = expectedGeneration ?? Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        bool SameLink() => generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar);
+        if (await GetKeyCheckAsync(1500).ConfigureAwait(false) != KeyCheck.Verified)
+            return null;
+        await _cmdGate.WaitAsync(ct).ConfigureAwait(false);
+        var terminal = new TaskCompletionSource<byte?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            if (_keyCheck != KeyCheck.Verified || _pendingFpGate is not null ||
+                link is null || !SameLink())
+                return (byte)ImmurokStatus.ErrBusy;
+            bool unlinkSelf = false;
+            bool managedDelete = command == ImmurokCommand.RouteWrite && payload.Length >= 4 &&
+                payload[2] == (byte)RoutingAction.DeleteFingerprint;
+            string? pairingDevice = _profiles.ActiveDeviceId;
+            if (payload.Length >= 4 && payload[2] == (byte)RoutingAction.Unlink)
+            {
+                byte[]? own = await SendCommandLockedAsync(ImmurokCommand.SlotStatus, [], 5000, ct, link)
+                    .ConfigureAwait(false);
+                if (own is not [(byte)ImmurokCommand.SlotStatus, 0, _, 1 or 2] ||
+                    !SameLink() || _keyCheck != KeyCheck.Verified)
+                    return null;
+                unlinkSelf = own[3] == payload[3];
             }
 
-            if (w.Status != GattCommunicationStatus.Success)
+            ct.ThrowIfCancellationRequested();
+            lock (_pendingLock)
             {
-                _log.LogError("写 CMD 失败: {Status}", w.Status);
-                lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
-                return null;
+                _routeGate = terminal;
+                _routeGateArmed = false;
+                _managedDeleteGate = managedDelete;
+            }
+            byte[]? response = await SendCommandLockedAsync(command, payload, 5000, ct, link)
+                .ConfigureAwait(false);
+            if (managedDelete && response is [0])
+                response = null;
+            if (response is { Length: 1 } && response[0] != (byte)ImmurokStatus.WaitFingerprint)
+            {
+                if (command is ImmurokCommand.AuthRequest or ImmurokCommand.CredentialConfirm && response[0] == 0)
+                    return null;
+                return response[0];
             }
 
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeoutCts.CancelAfter(timeoutMs);
-            try
+            using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timer.CancelAfter(30000);
+            byte? result = null;
+            if (response is { Length: 1 })
             {
-                return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+                try { result = await terminal.Task.WaitAsync(timer.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
             }
-            catch (OperationCanceledException)
-            {
-                _log.LogWarning("命令 0x{Cmd:X2} 超时", (byte)command);
-                lock (_pendingLock) { if (_pendingResponse == tcs) _pendingResponse = null; }
 
-                // 写成功（设备回了 ATT ACK）却连着几条命令都等不到回包、期间也没收到过任何通知：
-                // 链路是活的但通知订阅丢了（漏掉的断开重连，见 OnConnectionStatusChanged）。重建会话。
-                // 调用方主动取消的不算；指纹门挂着时不拆（设备在等触摸，门自己有超时）。
-                if (!ct.IsCancellationRequested
-                    && Interlocked.Increment(ref _rspTimeouts) >= RspTimeoutsBeforeRebuild
-                    && _pendingFpGate is null && _connected)
+            if (result is null)
+            {
+                // Cancel while still holding the transaction lock so an
+                // unrelated command cannot consume the cancellation reply.
+                lock (_pendingLock)
                 {
-                    _log.LogWarning("连续 {N} 条命令无回包，通知订阅疑已失效，重建会话", RspTimeoutsBeforeRebuild);
-                    HandleDisconnect();
+                    if (unlinkSelf || managedDelete)
+                        _routeGateArmed = true;
+                    else
+                    {
+                        _routeGate = null;
+                        _routeGateArmed = false;
+                    }
                 }
-                return null;
+                if (SameLink())
+                {
+                    bool legacy = command is ImmurokCommand.AuthRequest or ImmurokCommand.DeleteFp;
+                    var cancelCommand = legacy ? ImmurokCommand.GateCancel : ImmurokCommand.ManagementCancel;
+                    byte[]? cancelled = await SendCommandLockedAsync(cancelCommand, [], 3000, CancellationToken.None, link)
+                        .ConfigureAwait(false);
+                    if (unlinkSelf && cancelled is [(byte)ImmurokCommand.ManagementCancel, FingerprintRouting.UnlinkCommitted])
+                        result = 0;
+                    if (managedDelete && cancelled is [(byte)ImmurokCommand.ManagementCancel, var deletion])
+                    {
+                        if (deletion == FingerprintRouting.DeleteCommitted) result = 0;
+                        if (deletion == FingerprintRouting.DeleteFailed) result = (byte)ImmurokStatus.ErrUnknown;
+                    }
+                    if ((legacy || cancelled is not [(byte)ImmurokCommand.ManagementCancel, _]) &&
+                        SameLink())
+                        HandleDisconnect();
+                }
             }
+            if (managedDelete && result is null && terminal.Task.IsCompletedSuccessfully)
+                result = terminal.Task.Result;
+            if (unlinkSelf && _profiles.ActiveDeviceId == pairingDevice &&
+                (result == 0 || (terminal.Task.IsCompletedSuccessfully && terminal.Task.Result == 0)))
+            {
+                ResetPairing();
+                result = 0;
+            }
+            return result;
         }
         finally
         {
+            lock (_pendingLock) { _routeGate = null; _routeGateArmed = false; _managedDeleteGate = false; }
             _cmdGate.Release();
         }
     }
@@ -1072,7 +1218,8 @@ public sealed partial class BleManager : IAsyncDisposable
         ImmurokCommand.KeyRead or ImmurokCommand.KeyWrite or ImmurokCommand.KeyOtpGet
         or ImmurokCommand.KeyResult or ImmurokCommand.KeySign or ImmurokCommand.KeyGetPub
         or ImmurokCommand.KeyGenerate
-        or ImmurokCommand.PairInit or ImmurokCommand.PairConfirm or ImmurokCommand.Challenge;
+        or ImmurokCommand.PairInit or ImmurokCommand.PairConfirm or ImmurokCommand.Challenge
+        or ImmurokCommand.RouteRead or ImmurokCommand.RouteWrite;
 
     /// <summary>只留首字节（命令码 / 状态码）与总长度。</summary>
     private static string RedactFrame(byte[] frame)
@@ -1102,6 +1249,8 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private void OnRspValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
     {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        if (!ReferenceEquals(sender, _rspChar)) return;
         byte[] data = args.CharacteristicValue.ToArray();
         if (data.Length == 0) return;
 
@@ -1129,6 +1278,19 @@ public sealed partial class BleManager : IAsyncDisposable
 
         switch (data[0])
         {
+            case NotifyOpcode.SignedScreenUnlock:
+                if (_keyCheck == KeyCheck.Verified && _security.VerifyScreenUnlock(data))
+                {
+                    _log.LogInformation("Verified screen-only fingerprint match");
+                    _ = AcknowledgeScreenMatchAsync(sender, generation);
+                    SignedScreenUnlockMatched?.Invoke();
+                }
+                else
+                {
+                    _log.LogWarning("Rejected screen-only fingerprint match");
+                }
+                return;
+
             case NotifyOpcode.SignedFpMatch when data.Length == 11:
                 HandleSignedFpMatch(data);
                 return;
@@ -1160,6 +1322,24 @@ public sealed partial class BleManager : IAsyncDisposable
         }
 
         // 统一指纹门结果分发（SLOT_CLEAR 跨槽 / KEY_DELETE / KEY_COMMIT / OTP 取码 等）。
+        lock (_pendingLock)
+        {
+            if (_routeGate is { } gate && _routeGateArmed &&
+                data is not [(byte)ImmurokCommand.ManagementCancel, _])
+            {
+                if (data is [(byte)ImmurokCommand.CredentialConfirm, 0] &&
+                    _pendingCommandCode == ImmurokCommand.CredentialConfirm)
+                    gate.TrySetResult(0);
+                else if (_managedDeleteGate && data is [(byte)ImmurokCommand.RouteWrite, var deleteResult])
+                    gate.TrySetResult(deleteResult);
+                else if (data.Length == 1 &&
+                         data[0] is not ((byte)ImmurokStatus.ErrFpNotMatch or (byte)ImmurokStatus.WaitFingerprint) &&
+                         (data[0] != 0 || (!_managedDeleteGate && _pendingCommandCode != ImmurokCommand.CredentialConfirm)))
+                    gate.TrySetResult(data[0]);
+                return;
+            }
+        }
+
         if (_pendingFpGate is not null && data[0] != NotifyOpcode.FpMatchEvent)
         {
             // 0xE1：设备拒绝做长 ECC 运算（KEY_SIGN 等）——链路 supervision timeout 不足 3 s，
@@ -1249,6 +1429,11 @@ public sealed partial class BleManager : IAsyncDisposable
         // 其余：在途命令响应。
         lock (_pendingLock)
         {
+            if (data is [(byte)ImmurokCommand.CredentialConfirm or (byte)ImmurokCommand.RouteWrite, _])
+                return;
+            bool cancelReply = data is [(byte)ImmurokCommand.ManagementCancel, _];
+            if (cancelReply != (_pendingResponse is not null && _pendingCommandCode == ImmurokCommand.ManagementCancel))
+                return;
             var tcs = _pendingResponse;
             _pendingResponse = null;
             if (tcs is null)
@@ -1259,8 +1444,30 @@ public sealed partial class BleManager : IAsyncDisposable
                 _log.LogInformation("收到未识别的设备通知（无在途命令）: [{Hex}]", RedactFrame(data));
                 return;
             }
+            if (_routeGate is not null &&
+                _pendingCommandCode is ImmurokCommand.RouteWrite or ImmurokCommand.CredentialConfirm
+                    or ImmurokCommand.AuthRequest or ImmurokCommand.DeleteFp &&
+                data is [(byte)ImmurokStatus.WaitFingerprint])
+                _routeGateArmed = true;
             tcs.TrySetResult(data);
         }
+    }
+
+    private async Task AcknowledgeScreenMatchAsync(GattCharacteristic sender, int generation)
+    {
+        await _cmdGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (generation != Volatile.Read(ref _connectionGeneration) ||
+                !ReferenceEquals(sender, _rspChar) || _cmdChar is not { } characteristic)
+                return;
+            // The concurrent ACK requests no application-level response.
+            byte[] packet = [(byte)ImmurokCommand.FpMatchAck, 1, 1];
+            await Bounded(characteristic.WriteValueWithResultAsync(packet.AsBuffer(),
+                GattWriteOption.WriteWithResponse), WriteTimeoutMs).ConfigureAwait(false);
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Screen match acknowledgement failed"); }
+        finally { _cmdGate.Release(); }
     }
 
     private void HandleSignedFpMatch(byte[] data)
@@ -1510,12 +1717,12 @@ public sealed partial class BleManager : IAsyncDisposable
         ClearedLocalOnly,
         /// <summary>设备明确拒绝（活跃槽不是本机）。</summary>
         Rejected,
+        Unconfirmed,
     }
 
     /// <summary>
     /// 解绑本机所在的槽（SLOT_CLEAR 无 payload，无指纹门）。设备清槽后**重启**，
-    /// 因此「断开/无响应/超时」= 成功；仅明确收到 0xF2（NOT_PAIRED，活跃槽不是本机）才是拒绝。
-    /// 成功后清本地 shared_key。
+    /// 仅确认成功或已知旧协议设备断开时清本地 shared_key。
     ///
     /// <para>待解绑的设备不在身边（未连接）时不能直接失败：否则本机会被旧绑定永久卡住、
     /// 无法改配新设备。此时退化为「只清本地绑定数据」——本机随后即可与新设备配对，
@@ -1530,23 +1737,12 @@ public sealed partial class BleManager : IAsyncDisposable
             return ClearOwnResult.ClearedLocalOnly;
         }
 
-        // 只有「设备明确回了拒绝」才保留本地绑定；断开、超时、写失败一概按已清处理。
-        // 设备收到 0x3C 后当场清槽 + 擦 BLE bond + 重启，回复多半送不出来，这条路径才是常态。
-        // 这里若因为拿不到确认就跳过 ClearPairing，本机会留着一把对端已作废的 shared_key，
-        // 界面显示「已绑定的设备未连接」，而且再也解不掉（设备侧已经没这个槽了）。
-        byte[]? r;
-        try
-        {
-            r = await SendCommandAsync(ImmurokCommand.SlotClear, timeoutMs: 10000);
-        }
-        catch (Exception ex)
-        {
-            _log.LogWarning(ex, "解绑本机：发送 SLOT_CLEAR 期间链路中断，按设备已清处理");
-            r = null;
-        }
-
-        if (r is { Length: >= 2 } && r[1] == 0xF2)
-            return ClearOwnResult.Rejected; // 设备明确拒绝：本机不是活跃槽
+        var (response, disconnected) = await SendLegacySlotClearAsync([], 10000).ConfigureAwait(false);
+        if (response is [(byte)ImmurokCommand.SlotClear, 0xF2])
+            return ClearOwnResult.Rejected;
+        if (response is not ([0] or [(byte)ImmurokCommand.SlotClear, 0]) &&
+            !(response is null && disconnected))
+            return ClearOwnResult.Unconfirmed;
 
         _security.ClearPairing();
         _log.LogInformation("解绑本机完成，本地绑定数据已清除");
@@ -1559,7 +1755,7 @@ public sealed partial class BleManager : IAsyncDisposable
     /// </summary>
     public async Task<bool> ClearOtherSlotAsync(byte slot)
     {
-        byte[]? r = await SendCommandAsync(ImmurokCommand.SlotClear, new[] { slot });
+        var (r, _) = await SendLegacySlotClearAsync([slot], 5000).ConfigureAwait(false);
         if (r is not { Length: >= 1 }) return false;
 
         if (r[0] == (byte)ImmurokStatus.WaitFingerprint) // 0x11 → 等指纹
@@ -1568,7 +1764,32 @@ public sealed partial class BleManager : IAsyncDisposable
             return res is { Length: >= 1 } && res[0] == (byte)ImmurokStatus.Ok;
         }
         // 无门路径 [0x3C][status]
-        return r.Length >= 2 ? r[1] == 0x00 : r[0] == 0x00;
+        return r is [0] or [(byte)ImmurokCommand.SlotClear, 0];
+    }
+
+    private async Task<(byte[]? Response, bool Disconnected)> SendLegacySlotClearAsync(
+        byte[] payload, int timeoutMs)
+    {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        if (link is null || await GetKeyCheckAsync(1500).ConfigureAwait(false) != KeyCheck.Verified)
+            return (null, false);
+
+        bool SameLink() => generation == Volatile.Read(ref _connectionGeneration) && ReferenceEquals(link, _cmdChar);
+        await _cmdGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!SameLink() || _keyCheck != KeyCheck.Verified || _pendingFpGate is not null)
+                return (null, false);
+            byte[]? capabilities = await SendCommandLockedAsync(ImmurokCommand.RouteRead,
+                [FingerprintRouting.StatusIndex], 5000, CancellationToken.None, link).ConfigureAwait(false);
+            if (!SameLink() || !FingerprintRouting.IsLegacyStatusResponse(capabilities))
+                return (null, false);
+            byte[]? response = await SendCommandLockedAsync(ImmurokCommand.SlotClear,
+                payload, timeoutMs, CancellationToken.None, link).ConfigureAwait(false);
+            return (response, !SameLink());
+        }
+        finally { _cmdGate.Release(); }
     }
 
     /// <summary>
@@ -1577,6 +1798,14 @@ public sealed partial class BleManager : IAsyncDisposable
     /// </summary>
     public async Task CancelGateAsync()
     {
+        lock (_pendingLock)
+        {
+            if (_routeGate is { } route)
+            {
+                route.TrySetResult(null);
+                return;
+            }
+        }
         if (_pendingFpGate is null) return;
         _log.LogInformation("取消指纹门（客户端断开）");
         try { await SendCommandAsync(ImmurokCommand.GateCancel, timeoutMs: 3000); }
@@ -1654,18 +1883,8 @@ public sealed partial class BleManager : IAsyncDisposable
     /// 早先直接把 WAIT_FP 当成功返回，客户端会在用户还没触摸传感器时就刷新列表，
     /// 于是显示「已删除」但槽位仍在——删除看起来没生效。
     /// </summary>
-    public async Task<bool> DeleteFingerprintAsync(byte slotId)
-    {
-        byte[]? r = await SendCommandAsync(ImmurokCommand.DeleteFp, new[] { slotId });
-        if (r is not { Length: >= 1 }) return false;
-        if (r[0] == (byte)ImmurokStatus.Ok) return true;
-        if (r[0] == (byte)ImmurokStatus.WaitFingerprint)
-        {
-            byte[]? res = await RunFpGateAsync(30000).ConfigureAwait(false);
-            return res is { Length: >= 1 } && res[0] == (byte)ImmurokStatus.Ok;
-        }
-        return false;
-    }
+    public async Task<bool> DeleteFingerprintAsync(byte slotId, CancellationToken ct)
+        => await RunManagementCommandAsync(ImmurokCommand.DeleteFp, [slotId], ct).ConfigureAwait(false) == 0;
 
     /// <summary>
     /// ECDH 配对。流程：PAIR_INIT → 设备回 WAIT_BUTTON(0xF0) → 用户按设备键 →
@@ -1979,6 +2198,31 @@ public sealed partial class BleManager : IAsyncDisposable
 
     public enum GateOutcome { Ok, Rejected, Timeout, NoFingerprint }
 
+    public async Task<GateOutcome> ConfirmCredentialChangeAsync(CancellationToken ct)
+    {
+        int generation = Volatile.Read(ref _connectionGeneration);
+        var link = _cmdChar;
+        byte[]? capabilities = await ReadRoutingAsync(FingerprintRouting.StatusIndex, ct).ConfigureAwait(false);
+        if (link is null || !ReferenceEquals(link, _cmdChar) ||
+            generation != Volatile.Read(ref _connectionGeneration))
+            return GateOutcome.Timeout;
+        if (capabilities is [(byte)ImmurokStatus.ErrNoFpEnrolled])
+            return GateOutcome.NoFingerprint;
+        bool legacy = FingerprintRouting.IsLegacyStatusResponse(capabilities);
+        if (!legacy && (capabilities is null || FingerprintRouting.ParseStatus(capabilities) is null))
+            return GateOutcome.Timeout;
+        var command = legacy ? ImmurokCommand.AuthRequest : ImmurokCommand.CredentialConfirm;
+        byte? status = await RunManagementCommandAsync(command, [], ct, generation).ConfigureAwait(false);
+        return status switch
+        {
+            0 when ReferenceEquals(link, _cmdChar) &&
+                generation == Volatile.Read(ref _connectionGeneration) => GateOutcome.Ok,
+            (byte)ImmurokStatus.ErrNoFpEnrolled => GateOutcome.NoFingerprint,
+            null => GateOutcome.Timeout,
+            _ => GateOutcome.Rejected,
+        };
+    }
+
     /// <summary>裸指纹认证（AUTH_REQUEST 0x33，含指纹门）。用于 imk agent 运行高危命令前的用户在场确认。</summary>
     public async Task<bool> AuthenticateAsync(int timeoutMs = 30000)
         => await AuthenticateDetailedAsync(timeoutMs).ConfigureAwait(false) == GateOutcome.Ok;
@@ -1991,7 +2235,6 @@ public sealed partial class BleManager : IAsyncDisposable
     {
         byte[]? r = await SendCommandAsync(ImmurokCommand.AuthRequest, Array.Empty<byte>());
         if (r is not { Length: >= 1 }) return GateOutcome.Timeout;
-        if (r[0] == (byte)ImmurokStatus.Ok) return GateOutcome.Ok;
         if (r[0] == (byte)ImmurokStatus.WaitFingerprint)
         {
             byte[]? res = await RunFpGateAsync(timeoutMs);

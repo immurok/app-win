@@ -1,3 +1,4 @@
+using ImmurokCommon.Ble;
 using System.IO.Pipes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -201,6 +202,32 @@ public sealed class PipeClient
         catch (OperationCanceledException) { return null; }
         catch (Exception) { return ct.IsCancellationRequested ? null : "ERROR:DISCONNECTED"; }
     }
+
+    private async Task<(byte[]? Frame, bool Legacy)> ReadRoutingAsync(byte index)
+    {
+        string? reply = await SendAsync($"FP:ROUTING:{index}");
+        if (reply is null || !reply.StartsWith("OK:", StringComparison.Ordinal))
+            return (null, reply == "ERROR:UNSUPPORTED");
+        try { return (Convert.FromBase64String(reply[3..]), false); }
+        catch (FormatException) { return (null, false); }
+    }
+
+    public async Task<RoutingStatus?> RoutingStatusAsync()
+        => (await RoutingCapabilitiesAsync()).Status;
+
+    public async Task<(RoutingStatus? Status, bool Legacy)> RoutingCapabilitiesAsync()
+    {
+        var (frame, legacy) = await ReadRoutingAsync(FingerprintRouting.StatusIndex);
+        return (FingerprintRouting.ParseStatus(frame), legacy);
+    }
+
+    public async Task<FingerprintRoute?> FingerprintRouteAsync(byte slot)
+        => FingerprintRouting.ParseRoute((await ReadRoutingAsync(slot)).Frame);
+
+    public Task<string?> ChangeRoutingAsync(ushort revision, RoutingAction action, byte index, byte[]? value = null,
+        CancellationToken ct = default)
+        => SendAsync($"FP:ROUTESET:{revision}:{(byte)action}:{index}:{Convert.ToBase64String(value ?? [])}",
+            timeoutMs: 42000, ct: ct);
 
     /// <summary>删除指纹（设备端要过 30s 指纹门，故本地超时留出余量）。</summary>
     public Task<string?> FpDeleteAsync(byte slot, CancellationToken ct = default)

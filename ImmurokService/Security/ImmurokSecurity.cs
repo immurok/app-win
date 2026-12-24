@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using ImmurokCommon.Ble;
 using Microsoft.Extensions.Logging;
 using Org.BouncyCastle.Asn1.Sec;
 // 注意：不整体 using Org.BouncyCastle.Math.EC，避免其 ECPoint 与 System.Security.Cryptography.ECPoint 冲突。
@@ -93,10 +94,19 @@ public sealed class ImmurokSecurity
     /// message = data[0..3]；expected = HMAC-SHA256(shared_key, message)[0..8]。
     /// </summary>
     public (ushort PageId, bool Valid) VerifyFingerprintMatch(ReadOnlySpan<byte> data)
+        => VerifyMatch(data, NotifyOpcode.SignedFpMatch);
+
+    public bool VerifyScreenUnlock(ReadOnlySpan<byte> data)
     {
-        if (data.Length != 11 || data[0] != 0x21)
+        var (pageId, valid) = VerifyMatch(data, NotifyOpcode.SignedScreenUnlock);
+        return valid && pageId < FingerprintRouting.SlotCount;
+    }
+
+    private (ushort PageId, bool Valid) VerifyMatch(ReadOnlySpan<byte> data, byte opcode)
+    {
+        if (data.Length != 11 || data[0] != opcode)
         {
-            _log.LogWarning("0x21 通知长度非法: {Len}", data.Length);
+            _log.LogWarning("Invalid signed notification 0x{Opcode:X2}, length {Len}", opcode, data.Length);
             return (0, false);
         }
 

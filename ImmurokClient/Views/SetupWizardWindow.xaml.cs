@@ -654,8 +654,8 @@ public partial class SetupWizardWindow : FluentWindow
         string name = LogonName.Current();
 
         // 写凭据要在设备上触摸确认：统一的指纹等待窗（30s 倒计时 + 取消），取消 / 超时返回 null。
-        string? r = FpAuthDialog.Run(this, T("msg.fpauth.pass_set"),
-            () => AppServices.Pipe.PassSetAsync(name, pwd));
+        string? r = FpAuthDialog.RunCancellable(this, T("msg.fpauth.pass_set"),
+            ct => AppServices.Pipe.PassSetAsync(name, pwd, ct));
         if (r == IpcProtocol.Ok) _passConfigured = true;
         else if (r == IpcProtocol.DenyNoFingerprint) SetMessage(false, T("msg.setup.need_fp"));
         else SetMessage(false, T("msg.setup.save_fail", r ?? T("msg.setup.pass_cancelled")));

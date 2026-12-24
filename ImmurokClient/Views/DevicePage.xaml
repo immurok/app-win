@@ -131,6 +131,7 @@
 
                         <!-- 设备不在身边时槽位行不可见（槽位状态要查设备），此时仍需给出「解绑本机」
                              入口，否则无法改配新设备——所以这个按钮只在离线场景出现。 -->
+                        <StackPanel x:Name="RestoreActions" Orientation="Horizontal" Margin="0,8,0,0" />
                         <ui:Button x:Name="UnbindSelfBtn" Content="{loc:Tr device.unbind.self}" Icon="{ui:SymbolIcon PlugDisconnected24}"
                                    Appearance="Secondary" Click="OnUnbindSelfClick"
                                    HorizontalAlignment="Left" Visibility="Collapsed" />

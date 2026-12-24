@@ -29,6 +29,11 @@ public enum ImmurokCommand : byte
     SlotStatus   = 0x39,
     SlotClear    = 0x3C,
 
+    RouteRead    = 0x50,
+    RouteWrite   = 0x51,
+    CredentialConfirm = 0x52,
+    ManagementCancel = 0x53,
+
     // 片上密钥库（SSH/TOTP/API）—— 本期不实现，仅保留常量以备后续
     KeyCount     = 0x60,
     KeyRead      = 0x61,
@@ -88,6 +93,7 @@ public static class FpEnrollFailReason
 public static class NotifyOpcode
 {
     public const byte SignedFpMatch = 0x21;   // [0x21][page_id:2B LE][hmac:8B] = 11B
+    public const byte SignedScreenUnlock = 0x25; // Same layout, separate HMAC opcode.
     public const byte FpMatchEvent  = 0x23;   // 1B
     public const byte FpDiag        = 0x24;   // 8B：诊断模式下一次触摸的结局，见 Diagnostics/FpDiag.cs
     public const byte EnrollProgress = 0x11;  // 4B
