@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text;
+using ImmurokCommon.Protocol;
 using ImmurokService.Ble;
 using ImmurokService.Platform;
 using ImmurokService.Security;
@@ -23,7 +24,7 @@ namespace ImmurokService.Ipc;
 /// </summary>
 public sealed class CliServer : IAsyncDisposable
 {
-    private const string PipeName = "immurok-cli";
+    private const string PipeName = PipeNames.Cli;
 
     private readonly ILogger<CliServer> _log;
     private readonly BleManager _ble;

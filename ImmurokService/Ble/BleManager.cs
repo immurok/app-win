@@ -1649,6 +1649,23 @@ public sealed partial class BleManager : IAsyncDisposable
         return r is { Length: >= 1 } && r[0] == (byte)ImmurokStatus.Ok;
     }
 
+    public async Task<bool?> GetFpRelaxedAsync(CancellationToken ct)
+    {
+        var reply = await SendCommandAsync(ImmurokCommand.FpTune, [0xFF], ct: ct);
+        return reply is [(byte)ImmurokStatus.Ok, 0 or 1] ? reply[1] == 1 : null;
+    }
+
+    public async Task<GateOutcome> SetFpRelaxedAsync(bool enabled, CancellationToken ct)
+    {
+        var reply = await SendCommandAsync(ImmurokCommand.FpTune, [(byte)(enabled ? 1 : 0)], ct: ct);
+        // For a valid 0/1 payload FP_TUNE returns INVALID_PARAM when no auth finger exists.
+        if (reply is [(byte)ImmurokStatus.ErrInvalidParam or (byte)ImmurokStatus.ErrNoFpEnrolled])
+            return GateOutcome.NoFingerprint;
+        if (reply is not [(byte)ImmurokStatus.WaitFingerprint]) return GateOutcome.Rejected;
+        var result = await RunFpGateAsync(30000).ConfigureAwait(false);
+        return result is [(byte)ImmurokStatus.Ok] ? GateOutcome.Ok : GateOutcome.Rejected;
+    }
+
     /// <summary>
     /// 删除指纹（含指纹门）。设备回 0x11 时**必须**等门结果再返回：
     /// 早先直接把 WAIT_FP 当成功返回，客户端会在用户还没触摸传感器时就刷新列表，

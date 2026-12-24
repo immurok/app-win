@@ -647,6 +647,10 @@ public partial class SetupWizardWindow : FluentWindow
 
     private async void OnSetPasswordClick(object sender, RoutedEventArgs e) => await RunBusyAsync(async () =>
     {
+        string? hint = await PasswordDialog.CheckDeviceAsync();
+        if (!IsVisible || CurrentStep != Step.Password) return;
+        if (hint is not null) { SetMessage(false, hint); return; }
+
         var (ok, pwd) = PasswordDialog.Show(this, T(_passConfigured ? "setup.pass.change" : "wizard.password.set"));
         if (!ok || string.IsNullOrEmpty(pwd)) return;
 

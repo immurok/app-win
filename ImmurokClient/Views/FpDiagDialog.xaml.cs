@@ -39,7 +39,7 @@ public partial class FpDiagDialog : FluentWindow
     {
         InitializeComponent();
         _reportHeader = $"app {AboutPage.AppVersion} / firmware {firmware} / {Environment.OSVersion.VersionString}";
-        SlotsTitle.Text = T("diag.slots", FpDiagLog.ScoreFloor);
+        SlotsTitle.Text = T("diag.slots", _log.ScoreFloor);
         _copiedTimer.Tick += (_, _) =>
         {
             _copiedTimer.Stop();
@@ -64,6 +64,9 @@ public partial class FpDiagDialog : FluentWindow
 
     private async Task RunStreamAsync()
     {
+        _log.Relaxed = await AppServices.Pipe.GetFpRelaxedAsync(_cts.Token) == true;
+        if (_cts.IsCancellationRequested) return;
+        SlotsTitle.Text = T("diag.slots", _log.ScoreFloor);
         string? end = await AppServices.Pipe.FpDiagStreamAsync(
             frame => Dispatcher.BeginInvoke(() => OnFrame(frame)), _cts.Token);
         if (end is null || _cts.IsCancellationRequested) return; // 自己关的
@@ -174,7 +177,7 @@ public partial class FpDiagDialog : FluentWindow
             hits.Margin = new Thickness(8, 0, 10, 0);
             row.Children.Add(hits);
             TextBlock spread = At(Cell($"{s.Min} / {s.Avg} / {s.Max}", "Body"), 2);
-            if (s.Min < FpDiagLog.ScoreFloor) spread.SetResourceReference(TextBlock.ForegroundProperty, Ui.Critical);
+            if (s.Min < _log.ScoreFloor) spread.SetResourceReference(TextBlock.ForegroundProperty, Ui.Critical);
             row.Children.Add(spread);
             SlotsPanel.Children.Add(row);
         }
@@ -203,7 +206,7 @@ public partial class FpDiagDialog : FluentWindow
     }
 
     /// <summary>一条触摸记录：时间 · 圆点 · 结局 · 指纹 · 分数条 · 分数 · 耗时。</summary>
-    private static UIElement BuildRecordRow(FpDiagRecord r)
+    private UIElement BuildRecordRow(FpDiagRecord r)
     {
         var row = new Grid { Margin = new Thickness(0, 0, 0, 5) };
         foreach (double w in new double[] { 62, 16, 170, 110 })
@@ -230,7 +233,7 @@ public partial class FpDiagDialog : FluentWindow
     }
 
     /// <summary>分数条，竖线是固件的过线分数。宽度用星号列按比例分，不依赖实际像素宽。</summary>
-    private static UIElement ScoreBar(int score)
+    private UIElement ScoreBar(int score)
     {
         int clamped = Math.Clamp(score, 0, FpDiagLog.ScoreScale);
         var bar = new Grid { Height = 5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
@@ -243,13 +246,13 @@ public partial class FpDiagDialog : FluentWindow
         fillGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(clamped, 4), GridUnitType.Star) });
         fillGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(FpDiagLog.ScoreScale - clamped, GridUnitType.Star) });
         var fill = new Border { CornerRadius = new CornerRadius(2.5) };
-        fill.SetResourceReference(Border.BackgroundProperty, score >= FpDiagLog.ScoreFloor ? Ui.Success : Ui.Critical);
+        fill.SetResourceReference(Border.BackgroundProperty, score >= _log.ScoreFloor ? Ui.Success : Ui.Critical);
         fillGrid.Children.Add(fill);
         bar.Children.Add(fillGrid);
 
         var tickGrid = new Grid();
-        tickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(FpDiagLog.ScoreFloor, GridUnitType.Star) });
-        tickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(FpDiagLog.ScoreScale - FpDiagLog.ScoreFloor, GridUnitType.Star) });
+        tickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(_log.ScoreFloor, GridUnitType.Star) });
+        tickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(FpDiagLog.ScoreScale - _log.ScoreFloor, GridUnitType.Star) });
         var tick = new Rectangle { Width = 1, HorizontalAlignment = HorizontalAlignment.Left, Opacity = 0.6 };
         tick.SetResourceReference(Shape.FillProperty, Ui.Primary);
         tickGrid.Children.Add(At(tick, 1));

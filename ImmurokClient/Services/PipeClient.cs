@@ -202,6 +202,17 @@ public sealed class PipeClient
         catch (Exception) { return ct.IsCancellationRequested ? null : "ERROR:DISCONNECTED"; }
     }
 
+    public async Task<bool?> GetFpRelaxedAsync(CancellationToken ct = default)
+        => (await SendAsync($"{IpcProtocol.Fp}:{IpcProtocol.FpTuneGet}", timeoutMs: 7000, ct: ct)) switch
+        {
+            "OK:1" => true,
+            "OK:0" => false,
+            _ => null,
+        };
+
+    public Task<string?> SetFpRelaxedAsync(bool enabled)
+        => SendAsync($"{IpcProtocol.Fp}:{IpcProtocol.FpTuneSet}:{(enabled ? 1 : 0)}", timeoutMs: 45000);
+
     /// <summary>删除指纹（设备端要过 30s 指纹门，故本地超时留出余量）。</summary>
     public Task<string?> FpDeleteAsync(byte slot, CancellationToken ct = default)
         => SendAsync($"{IpcProtocol.Fp}:{IpcProtocol.FpDelete}:{slot}", timeoutMs: 40000, ct: ct);

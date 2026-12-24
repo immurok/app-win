@@ -2,6 +2,7 @@ using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using ImmurokCommon.Ble;
+using ImmurokCommon.Protocol;
 using ImmurokService.Ble;
 using ImmurokService.Ipc;
 using ImmurokService.Security;
@@ -18,7 +19,7 @@ namespace ImmurokService.Ssh;
 /// </summary>
 public sealed class SshAgentServer : IAsyncDisposable
 {
-    private const string PipeName = "openssh-ssh-agent"; // 完整名 \\.\pipe\openssh-ssh-agent
+    private const string PipeName = PipeNames.SshAgent; // 完整名 \\.\pipe\openssh-ssh-agent
     private const byte SSH_AGENT_FAILURE = 5;
     private const byte SSH_AGENTC_REQUEST_IDENTITIES = 11;
     private const byte SSH_AGENT_IDENTITIES_ANSWER = 12;
@@ -92,6 +93,7 @@ public sealed class SshAgentServer : IAsyncDisposable
         _cts?.Cancel();
         try { await _acceptLoop; } catch { /* ignore */ }
         _acceptLoop = null;
+        Contended = false;
         _cts?.Dispose();
         _log.LogInformation("SSH agent 已停止");
     }

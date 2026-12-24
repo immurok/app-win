@@ -65,6 +65,8 @@ public static class IpcProtocol
     public const string FpList   = "LIST";
     public const string FpSlots  = "SLOTS";  // FP:SLOTS -> OK:<bitmap 整数>
     public const string FpEnroll = "ENROLL";
+    public const string FpTuneGet = "TUNEGET";
+    public const string FpTuneSet = "TUNESET";
     public const string FpDelete = "DELETE";
     public const string FpStatus = "STATUS";
     /// <summary>

@@ -7,6 +7,9 @@ public static class PipeNames
     public const string ClientService = "immurok";
     public const string ClientServiceFull = @"\\.\pipe\immurok";
 
+    public const string Cli = "immurok-cli";
+    public const string SshAgent = "openssh-ssh-agent";
+
     /// <summary>Service → Credential Provider：原始 UTF-16 用户名/密码。</summary>
     public const string CredentialProvider = "ImmurokCredentialProvider";
     public const string CredentialProviderFull = @"\\.\pipe\ImmurokCredentialProvider";

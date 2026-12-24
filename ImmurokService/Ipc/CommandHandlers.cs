@@ -73,7 +73,7 @@ public sealed class CommandHandlers
     private static readonly HashSet<string> ReadOnlyCommands = new(StringComparer.Ordinal)
     {
         "STATUS", "INFO", "CONNPARAMS", "SECURITY:STATUS", "FEATURE:GET", "PASS:STATUS", "PAIR:STATUS", "SLOT:STATUS",
-        "FP:LIST", "FP:SLOTS", "FP:STATUS", "KEY:LIST", "KEY:LISTP", "KEY:SSHPUB", "OTA:INFO", "OTA:VERSION", "SSHAGENT:STATUS", "WSL:STATUS",
+        "FP:LIST", "FP:SLOTS", "FP:TUNEGET", "FP:STATUS", "KEY:LIST", "KEY:LISTP", "KEY:SSHPUB", "OTA:INFO", "OTA:VERSION", "SSHAGENT:STATUS", "WSL:STATUS",
     };
 
     /// <summary>靠设备指纹门（+ GateBudget）而不靠身份：本来就是给 imk 用的。</summary>
@@ -328,7 +328,8 @@ public sealed class CommandHandlers
     /// <summary>
     /// SECURITY:STATUS（设计稿 §4）。各项是给人看的健康提示，不是安全判定的输入（§9.2）：
     ///   cp_pipe: ok / squatted / unknown（还没触发过解锁）
-    ///   service_pipe: ok / contended（某条管道的首实例创建失败，名字被占）
+    ///   service_pipe: ok / contended（管道创建失败）
+    ///   failed_pipes: comma-separated names of failed listeners
     ///   caller_check: signed / path-only（Service 未签名）/ off（--allow-unsigned-clients）
     ///   data_acl: ok / loose（数据目录 DACL 里仍有 Users / Everyone）
     ///   pairing_scope: user / machine（未迁移）/ unreadable（服务账户被改过）/ none（未配对）
@@ -343,7 +344,8 @@ public sealed class CommandHandlers
             ScreenUnlocker.PeerCheck.Squatted => "squatted",
             _ => "unknown",
         };
-        string pipe = _status.AnyPipeContended ? "contended" : "ok";
+        var failedPipes = _status.GetFailedPipes();
+        string pipe = failedPipes.Length > 0 ? "contended" : "ok";
         string acl = _dataDir.IsLoose() ? "loose" : "ok";
         string scope = _pairing.KeyScope switch
         {
@@ -353,7 +355,8 @@ public sealed class CommandHandlers
             _ => "none",
         };
         return $"{IpcProtocol.Ok}:cp_pipe={cp};service_pipe={pipe};caller_check={_policy.Mode};" +
-               $"data_acl={acl};pairing_scope={scope};owner={(_owner.IsSet ? "set" : "unset")}";
+               $"data_acl={acl};pairing_scope={scope};owner={(_owner.IsSet ? "set" : "unset")};" +
+               $"failed_pipes={string.Join(",", failedPipes)}";
     }
 
     /// <summary>取消进行中的指纹门，让设备停止闪灯等待，等待中的操作立即以失败收尾。</summary>
@@ -463,6 +466,22 @@ public sealed class CommandHandlers
                 bool ok = await _ble.StartEnrollmentAsync(slot);
                 return ok ? $"{IpcProtocol.Ok}:ENROLL_STARTED" : IpcProtocol.ErrEnrollFailed;
             }
+            case IpcProtocol.FpTuneGet:
+                return (await _ble.GetFpRelaxedAsync(ct)) switch
+                {
+                    true => $"{IpcProtocol.Ok}:1",
+                    false => $"{IpcProtocol.Ok}:0",
+                    null => IpcProtocol.Error,
+                };
+            case IpcProtocol.FpTuneSet:
+                if (parts.Length != 3 || parts[2] is not ("0" or "1"))
+                    return IpcProtocol.ErrInvalidFormat;
+                return (await _ble.SetFpRelaxedAsync(parts[2] == "1", ct)) switch
+                {
+                    BleManager.GateOutcome.Ok => IpcProtocol.Ok,
+                    BleManager.GateOutcome.NoFingerprint => IpcProtocol.DenyNoFingerprint,
+                    _ => IpcProtocol.Error,
+                };
             case IpcProtocol.FpDelete:
             {
                 if (parts.Length < 3 || !byte.TryParse(parts[2], out byte slot))

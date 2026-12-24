@@ -77,6 +77,44 @@ public partial class SetupPage : Page
         AutoStartToggle.IsChecked = AutoStart.IsEnabled;
         AutoStartFail.Visibility = Visibility.Collapsed;
         _loading = false;
+        await RefreshTuneAsync();
+    }
+
+    private async Task RefreshTuneAsync(string? warning = null)
+    {
+        TuneToggle.IsEnabled = false;
+        TuneRetry.Visibility = Visibility.Collapsed;
+        bool? enabled = await AppServices.Pipe.GetFpRelaxedAsync();
+        TuneToggle.IsChecked = enabled == true;
+        TuneToggle.IsEnabled = enabled.HasValue;
+        TuneRetry.Visibility = enabled.HasValue ? Visibility.Collapsed : Visibility.Visible;
+        TuneHint.Text = enabled.HasValue ? warning ?? "" : T("setup.fp_tune.unavailable");
+        TuneHint.Visibility = TuneHint.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private async void OnTuneRetry(object sender, RoutedEventArgs e) => await RefreshTuneAsync();
+
+    private async void OnTuneClick(object sender, RoutedEventArgs e)
+    {
+        bool enable = TuneToggle.IsChecked == true;
+        TuneToggle.IsChecked = !enable;
+        var owner = Window.GetWindow(this);
+        if (enable && !MessageDialog.Confirm(owner, T("setup.fp_tune"), T("setup.fp_tune.confirm"))) return;
+
+        TuneToggle.IsEnabled = false;
+        if (!await PairingGuard.EnsurePairedAsync(owner))
+        {
+            await RefreshTuneAsync();
+            return;
+        }
+        string? result = FpAuthDialog.Run(owner, T("setup.fp_tune.gate"),
+            () => AppServices.Pipe.SetFpRelaxedAsync(enable));
+        await RefreshTuneAsync(result switch
+        {
+            IpcProtocol.Ok => null,
+            IpcProtocol.DenyNoFingerprint => T("setup.fp_tune.enroll"),
+            _ => T("setup.fp_tune.failed"),
+        });
     }
 
     /// <summary>
@@ -113,6 +151,15 @@ public partial class SetupPage : Page
 
     private async void OnSetClick(object sender, RoutedEventArgs e)
     {
+        if (!SetBtn.IsEnabled || !ChangeBtn.IsEnabled) return;
+        SetBtn.IsEnabled = ChangeBtn.IsEnabled = false;
+        string? hint;
+        try { hint = await PasswordDialog.CheckDeviceAsync(); }
+        finally { SetBtn.IsEnabled = ChangeBtn.IsEnabled = true; }
+        if (!IsVisible) return;
+        PassHint.Text = hint ?? "";
+        if (hint is not null) return;
+
         // 「设置」和「更改」共用这一个入口：PASS:SET 直接覆盖已存的那份，不用先清除。
         var (ok, pwd) = PasswordDialog.Show(Window.GetWindow(this),
             T(_configured ? "setup.pass.change" : "setup.pass.set"));

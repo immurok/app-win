@@ -1,4 +1,6 @@
+using System.Threading.Tasks;
 using System.Windows;
+using ImmurokCommon.Protocol;
 using System.Windows.Controls;
 using ImmurokClient.Localization;
 using ImmurokClient.Services;
@@ -16,6 +18,32 @@ namespace ImmurokClient.Views;
 /// </summary>
 internal static class PasswordDialog
 {
+    // 两个设置入口都在收集密码前检查。最终授权仍由服务和设备执行。
+    internal static async Task<string?> CheckDeviceAsync()
+    {
+        var pipe = AppServices.Pipe;
+        var loc = Loc.Instance;
+        string? status = await pipe.StatusAsync();
+        if (status is null) return loc.T("msg.setup.pass_noservice");
+        if (status.Split(IpcProtocol.Sep) is not [IpcProtocol.Status, "1", ..])
+            return loc.T("wizard.pair.need.connect");
+
+        string? pair = await pipe.PairStatusAsync();
+        if (pair is null) return loc.T("msg.setup.pass_noservice");
+        if (pair == $"{IpcProtocol.Ok}:PAIRED:{IpcProtocol.PairKeyMismatch}")
+            return loc.T("device.pair.key_mismatch");
+        if (pair == $"{IpcProtocol.Ok}:UNPAIRED" || pair == $"{IpcProtocol.Ok}:PAIRED:{IpcProtocol.PairKeyMissing}")
+            return loc.T("wizard.password.need.pair");
+        if (pair != $"{IpcProtocol.Ok}:PAIRED") return loc.T("common.read_fail", pair);
+
+        // 只统计认证槽 0–4。旧固件或临时读取失败时，交由保存请求判断。
+        string? slots = await pipe.FpSlotsAsync();
+        if (slots?.Split(IpcProtocol.Sep) is [IpcProtocol.Ok, var bits, ..]
+            && byte.TryParse(bits, out byte bitmap) && (bitmap & 0x1f) == 0)
+            return loc.T("msg.setup.need_fp");
+        return null;
+    }
+
     /// <summary>
     /// 返回 (是否确定, 密码)。取消返回 (false, "")。返回 true 时密码已通过校验
     /// （或校验下不了结论——账户锁定、Entra 账户等，见 <see cref="LogonCheck"/>，照旧放行）。

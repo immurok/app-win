@@ -31,6 +31,8 @@ public partial class FpAuthDialog : FluentWindow
     private DateTime _deadline;
     private bool _done;      // 操作已返回
     private bool _cancelled; // 用户主动取消
+    private bool _rendered;
+    private bool _closed;
 
     private FpAuthDialog(string action)
     {
@@ -59,8 +61,20 @@ public partial class FpAuthDialog : FluentWindow
         else dlg.WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen;
 
         T? result = default;
-        dlg.Loaded += async (_, _) =>
+        dlg.ContentRendered += StartOnce;
+        dlg.ShowDialog();
+        return dlg._cancelled ? default : result;
+
+        async void StartOnce(object? sender, EventArgs e)
         {
+            dlg.ContentRendered -= StartOnce;
+            // WPF-UI 的标题栏也在 ContentRendered 里取 HWND。等所有订阅者执行完，
+            // 再启动可能同步完成并关窗的操作。
+            await Dispatcher.Yield(DispatcherPriority.Normal);
+            if (dlg._closed) return;
+            dlg._rendered = true;
+            if (dlg._cancelled) { dlg.Close(); return; }
+            dlg._deadline = DateTime.UtcNow.AddSeconds(TimeoutSec);
             dlg.StartPulse();
             dlg._timer.Start();
             try
@@ -69,16 +83,14 @@ public partial class FpAuthDialog : FluentWindow
             }
             catch (Exception) { result = default; }
             dlg._done = true;
-            dlg.Close();
-        };
-        dlg.ShowDialog();
-        return dlg._cancelled ? default : result;
+            if (!dlg._closed && !dlg._cancelled) dlg.Close();
+        }
     }
 
     /// <summary>进入下一个待认证的步骤：换说明文案 + 倒计时重新计起。</summary>
     private void NextStep(string action)
     {
-        if (_cancelled) return;
+        if (_cancelled || _closed) return;
         ActionText.Text = action;
         HeadText.Text = T("fpauth.head");
         FpGlyph.Opacity = 1.0;
@@ -109,14 +121,15 @@ public partial class FpAuthDialog : FluentWindow
 
     private async void OnCloseClick(object sender, RoutedEventArgs e)
     {
-        if (_done) { Close(); return; }
+        if (_cancelled || _closed) return;
+        if (_done || !_rendered) { Close(); return; }
         // 先让设备停止等待，再关窗——否则设备会一直闪到 30s 超时。
         _cancelled = true;
         _timer.Stop();
         CloseBtn.IsEnabled = false;
         SecondsText.Text = T("fpauth.cancelling");
         await AppServices.Pipe.CancelGateAsync();
-        Close();
+        if (!_closed) Close();
     }
 
     // ---- 呼吸动画：提示「现在请触摸设备」----
@@ -137,8 +150,20 @@ public partial class FpAuthDialog : FluentWindow
         Pulse.Opacity = 0;
     }
 
+    protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
+    {
+        base.OnClosing(e);
+        // 首帧完成前按 Esc / Alt+F4，也必须让标题栏先完成初始化。
+        if (!_rendered && !_closed)
+        {
+            _cancelled = true;
+            e.Cancel = true;
+        }
+    }
+
     protected override void OnClosed(EventArgs e)
     {
+        _closed = true;
         _timer.Stop();
         _timer.Tick -= OnTick;
         base.OnClosed(e);

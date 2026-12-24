@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Linq;
+using ImmurokCommon.Protocol;
 
 namespace ImmurokClient.Services;
 
@@ -14,6 +15,7 @@ public sealed class SecurityStatusInfo
 
     public IReadOnlyDictionary<string, string> Raw { get; }
     public IReadOnlyList<Item> Items { get; }
+    public IReadOnlyList<string> PipeHintKeys { get; }
     public bool AllOk => Items.All(i => i.Ok);
     public Item? FirstProblem => Items.FirstOrDefault(i => !i.Ok);
 
@@ -24,6 +26,18 @@ public sealed class SecurityStatusInfo
 
         string cp = V("cp_pipe");
         string pipe = V("service_pipe");
+        PipeHintKeys = pipe == "contended"
+            ? V("failed_pipes").Split(',', System.StringSplitOptions.RemoveEmptyEntries)
+                .Select(name => name switch
+                {
+                    PipeNames.ClientService => "security.status.pipe_app",
+                    PipeNames.Cli => "security.status.pipe_cli",
+                    PipeNames.SshAgent => "security.status.pipe_ssh",
+                    _ => "security.status.pipe_unknown",
+                }).Distinct().ToArray()
+            : [];
+        if (pipe == "contended" && PipeHintKeys.Count == 0)
+            PipeHintKeys = ["security.status.pipe_unknown"];
         string caller = V("caller_check");
         string acl = V("data_acl");
         string scope = V("pairing_scope");

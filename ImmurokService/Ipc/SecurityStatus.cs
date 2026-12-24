@@ -14,15 +14,14 @@ public sealed class SecurityStatus
 
     public void RegisterPipe(string name, Func<bool> contended) => _pipes[name] = contended;
 
-    public bool AnyPipeContended
+    public string[] GetFailedPipes()
     {
-        get
+        var failed = new List<string>();
+        foreach (var (name, contended) in _pipes)
         {
-            foreach (var f in _pipes.Values)
-            {
-                try { if (f()) return true; } catch { /* ignore */ }
-            }
-            return false;
+            try { if (contended()) failed.Add(name); } catch { /* ignore */ }
         }
+        failed.Sort(StringComparer.Ordinal);
+        return failed.ToArray();
     }
 }

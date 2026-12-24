@@ -58,6 +58,8 @@ public partial class StatusPage : Page
             {
                 string? hint = item.Ok ? (item.HintKey is { } h ? T(h) : null)
                                        : (item.BannerKey is { } b ? T(b) : null);
+                if (item.Key == "service_pipe" && !item.Ok)
+                    hint = string.Join("\n", sec.PipeHintKeys.Select(key => T(key)));
                 AddItem(T(item.LabelKey), item.Ok, hint);
             }
         }

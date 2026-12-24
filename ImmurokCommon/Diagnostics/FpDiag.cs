@@ -138,7 +138,8 @@ public enum FpDiagAdvice { More, Good, Image, Template }
 public sealed class FpDiagLog
 {
     /// <summary>固件侧的二次分数门槛（FP_MIN_MATCH_SCORE），只用于界面标注，设备已经按它判过了。</summary>
-    public const int ScoreFloor = 150;
+    public bool Relaxed { get; set; }
+    public int ScoreFloor => Relaxed ? 100 : 150;
     /// <summary>分数条的满刻度。R559S 的分数大致在 0–400。</summary>
     public const int ScoreScale = 400;
     /// <summary>最早带诊断模式的固件。</summary>

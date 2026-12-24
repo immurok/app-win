@@ -11,6 +11,17 @@ namespace ImmurokTests;
 /// </summary>
 public class FpDiagTests
 {
+    [Fact]
+    public void ScoreFloorTracksDeviceSettingInReport()
+    {
+        var log = new FpDiagLog { Relaxed = true };
+        Assert.Equal(100, log.ScoreFloor);
+        Assert.Contains("score floor 100", log.Report("h"));
+        log.Relaxed = false;
+        Assert.Equal(150, log.ScoreFloor);
+        Assert.Contains("score floor 150", log.Report("h"));
+    }
+
     private static readonly DateTime T0 = new(2026, 12, 13, 22, 31, 40);
 
     private static FpDiagEvent Ev(FpDiagOutcome o, byte ack = 0, byte slot = 0, int score = 0, int ms = 0)

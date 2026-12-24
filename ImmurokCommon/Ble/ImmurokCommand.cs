@@ -16,6 +16,7 @@ public enum ImmurokCommand : byte
     FpList       = 0x13,
     FpDiag       = 0x14, // 指纹诊断模式开关，payload [on:1]，固件 1.9.5+；重发 [1] 即续期，设备侧 60s 自动失效
 
+    FpTune       = 0x15, // Firmware 1.9.6+. FF reads, 00/01 require a fingerprint.
     FpMatchAck   = 0x22,
 
     PairInit     = 0x30,

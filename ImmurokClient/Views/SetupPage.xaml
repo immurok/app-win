@@ -44,6 +44,20 @@
                                Style="{StaticResource CaptionCaution}" Margin="38,6,0,0" Visibility="Collapsed" />
                 </c:SettingCard>
 
+                <c:SettingCard Icon="Fingerprint24" Title="{loc:Tr setup.fp_tune}"
+                               Description="{loc:Tr setup.fp_tune.desc}" Margin="0,0,0,16">
+                    <c:SettingCard.Action>
+                        <StackPanel Orientation="Horizontal">
+                            <ui:Button x:Name="TuneRetry" Content="{loc:Tr common.refresh}" Visibility="Collapsed"
+                                       Click="OnTuneRetry" Margin="0,0,12,0" />
+                            <ui:ToggleSwitch x:Name="TuneToggle" Click="OnTuneClick" IsEnabled="False"
+                                             AutomationProperties.Name="{loc:Tr setup.fp_tune}" />
+                        </StackPanel>
+                    </c:SettingCard.Action>
+                    <TextBlock x:Name="TuneHint" Style="{StaticResource CaptionCaution}" TextWrapping="Wrap"
+                               Margin="38,6,0,0" Visibility="Collapsed" />
+                </c:SettingCard>
+
                 <!-- 解锁密码 -->
                 <c:SettingCard Icon="Key24" Title="{loc:Tr setup.pass.label}"
                                Description="{loc:Tr setup.pass.desc}" Margin="0,0,0,4">
