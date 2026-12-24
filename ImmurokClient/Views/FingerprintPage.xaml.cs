@@ -219,7 +219,7 @@ public partial class FingerprintPage : Page
 
     private UIElement BuildRouteEditor(byte slot, FingerprintRoute route, UIElement delete, Viewbox icon)
     {
-        string displayName = string.IsNullOrEmpty(route.Name) ? T("routing.finger", slot + 1) : route.Name;
+        string displayName = RoutingDisplayName(slot, route.Name);
         var name = new TextBox
         {
             Text = displayName, MinWidth = 90,
@@ -406,6 +406,9 @@ public partial class FingerprintPage : Page
         finally { _busy = false; }
     }
 
+    internal static string RoutingDisplayName(byte slot, string name) =>
+        string.IsNullOrEmpty(name) ? T("routing.finger", slot + 1) : name;
+
     private async Task DeleteAsync(byte slot)
     {
         if (_busy || HasEdits)
@@ -414,20 +417,31 @@ public partial class FingerprintPage : Page
             return;
         }
         ushort? revision = _routing?.Revision;
+        string name = _editors.Find(row => row.Slot == slot)?.DisplayName ?? RoutingDisplayName(slot, "");
         if (!await PairingGuard.EnsurePairedAsync(Window.GetWindow(this))) return;
         _busy = true;
         try
         {
             // 删除指纹要在设备上过指纹门，弹认证窗（含 30s 倒计时）。
             string? r = FpAuthDialog.RunCancellable(Window.GetWindow(this),
-                T("msg.fpauth.fp_delete", slot),
+                revision.HasValue ? T("routing.confirm_delete", name) : T("msg.fpauth.fp_delete", slot),
                 ct => revision is { } expected
                     ? AppServices.Pipe.ChangeRoutingAsync(expected, RoutingAction.DeleteFingerprint, slot, ct: ct)
                     : AppServices.Pipe.FpDeleteAsync(slot, ct));
-            StatusText.Text = r == "ERROR:STALE" ? T("routing.stale")
-                : r is "OK:DELETED" or IpcProtocol.Ok ? T("msg.fp.delete_ok", slot)
-                : T("common.delete_fail", r ?? "");
-            await RefreshAsync();
+            bool refreshed = await RefreshAsync(requireRouting: revision.HasValue);
+            if (revision.HasValue && r is null)
+            {
+                StatusText.Text = refreshed && _routing is { } current
+                    ? T((current.Fingers & (1 << slot)) == 0 ? "routing.delete_done" : "routing.delete_present", name)
+                    : T("routing.delete_unknown");
+            }
+            else
+            {
+                StatusText.Text = r == "ERROR:STALE" ? T("routing.stale")
+                    : r is "OK:DELETED" or IpcProtocol.Ok
+                        ? revision.HasValue ? T("routing.delete_done", name) : T("msg.fp.delete_ok", slot)
+                        : T("common.delete_fail", r ?? "");
+            }
         }
         finally { _busy = false; }
     }

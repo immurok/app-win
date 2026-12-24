@@ -1082,6 +1082,7 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private TaskCompletionSource<byte?>? _routeGate;
     private bool _routeGateArmed;
+    private bool _managedDeleteGate;
 
     public async Task<byte[]?> ReadRoutingAsync(byte index, CancellationToken ct)
     {
@@ -1117,6 +1118,8 @@ public sealed partial class BleManager : IAsyncDisposable
                 link is null || !SameLink())
                 return (byte)ImmurokStatus.ErrBusy;
             bool unlinkSelf = false;
+            bool managedDelete = command == ImmurokCommand.RouteWrite && payload.Length >= 4 &&
+                payload[2] == (byte)RoutingAction.DeleteFingerprint;
             string? pairingDevice = _profiles.ActiveDeviceId;
             if (payload.Length >= 4 && payload[2] == (byte)RoutingAction.Unlink)
             {
@@ -1129,9 +1132,16 @@ public sealed partial class BleManager : IAsyncDisposable
             }
 
             ct.ThrowIfCancellationRequested();
-            lock (_pendingLock) { _routeGate = terminal; _routeGateArmed = false; }
+            lock (_pendingLock)
+            {
+                _routeGate = terminal;
+                _routeGateArmed = false;
+                _managedDeleteGate = managedDelete;
+            }
             byte[]? response = await SendCommandLockedAsync(command, payload, 5000, ct, link)
                 .ConfigureAwait(false);
+            if (managedDelete && response is [0])
+                response = null;
             if (response is { Length: 1 } && response[0] != (byte)ImmurokStatus.WaitFingerprint)
             {
                 if (command is ImmurokCommand.AuthRequest or ImmurokCommand.CredentialConfirm && response[0] == 0)
@@ -1154,7 +1164,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 // unrelated command cannot consume the cancellation reply.
                 lock (_pendingLock)
                 {
-                    if (unlinkSelf)
+                    if (unlinkSelf || managedDelete)
                         _routeGateArmed = true;
                     else
                     {
@@ -1170,11 +1180,18 @@ public sealed partial class BleManager : IAsyncDisposable
                         .ConfigureAwait(false);
                     if (unlinkSelf && cancelled is [(byte)ImmurokCommand.ManagementCancel, FingerprintRouting.UnlinkCommitted])
                         result = 0;
+                    if (managedDelete && cancelled is [(byte)ImmurokCommand.ManagementCancel, var deletion])
+                    {
+                        if (deletion == FingerprintRouting.DeleteCommitted) result = 0;
+                        if (deletion == FingerprintRouting.DeleteFailed) result = (byte)ImmurokStatus.ErrUnknown;
+                    }
                     if ((legacy || cancelled is not [(byte)ImmurokCommand.ManagementCancel, _]) &&
                         SameLink())
                         HandleDisconnect();
                 }
             }
+            if (managedDelete && result is null && terminal.Task.IsCompletedSuccessfully)
+                result = terminal.Task.Result;
             if (unlinkSelf && _profiles.ActiveDeviceId == pairingDevice &&
                 (result == 0 || (terminal.Task.IsCompletedSuccessfully && terminal.Task.Result == 0)))
             {
@@ -1185,7 +1202,7 @@ public sealed partial class BleManager : IAsyncDisposable
         }
         finally
         {
-            lock (_pendingLock) { _routeGate = null; _routeGateArmed = false; }
+            lock (_pendingLock) { _routeGate = null; _routeGateArmed = false; _managedDeleteGate = false; }
             _cmdGate.Release();
         }
     }
@@ -1313,9 +1330,11 @@ public sealed partial class BleManager : IAsyncDisposable
                 if (data is [(byte)ImmurokCommand.CredentialConfirm, 0] &&
                     _pendingCommandCode == ImmurokCommand.CredentialConfirm)
                     gate.TrySetResult(0);
+                else if (_managedDeleteGate && data is [(byte)ImmurokCommand.RouteWrite, var deleteResult])
+                    gate.TrySetResult(deleteResult);
                 else if (data.Length == 1 &&
                          data[0] is not ((byte)ImmurokStatus.ErrFpNotMatch or (byte)ImmurokStatus.WaitFingerprint) &&
-                         (data[0] != 0 || _pendingCommandCode != ImmurokCommand.CredentialConfirm))
+                         (data[0] != 0 || (!_managedDeleteGate && _pendingCommandCode != ImmurokCommand.CredentialConfirm)))
                     gate.TrySetResult(data[0]);
                 return;
             }
@@ -1410,7 +1429,7 @@ public sealed partial class BleManager : IAsyncDisposable
         // 其余：在途命令响应。
         lock (_pendingLock)
         {
-            if (data is [(byte)ImmurokCommand.CredentialConfirm, _])
+            if (data is [(byte)ImmurokCommand.CredentialConfirm or (byte)ImmurokCommand.RouteWrite, _])
                 return;
             bool cancelReply = data is [(byte)ImmurokCommand.ManagementCancel, _];
             if (cancelReply != (_pendingResponse is not null && _pendingCommandCode == ImmurokCommand.ManagementCancel))

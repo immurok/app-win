@@ -352,7 +352,7 @@ public partial class DevicePage : Page
                         return;
                     }
                     if (route.Destination == slot)
-                        affected.Add(string.IsNullOrEmpty(route.Name) ? T("msg.fp.slot", finger) : route.Name);
+                        affected.Add(FingerprintPage.RoutingDisplayName(finger, route.Name));
                 }
                 confirmation += "\n\n" + T("routing.restore_affected",
                     affected.Count == 0 ? T("routing.none") : string.Join(", ", affected));

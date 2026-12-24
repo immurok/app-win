@@ -15,6 +15,8 @@ public static class FingerprintRouting
     public const byte SlotCount = 5;
     public const int MaxNameBytes = 24;
     public const byte UnlinkCommitted = 1;
+    public const byte DeleteCommitted = 2;
+    public const byte DeleteFailed = 3;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     public static bool IsLegacyStatusResponse(ReadOnlySpan<byte> data) =>
