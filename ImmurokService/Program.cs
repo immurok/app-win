@@ -63,6 +63,7 @@ string logPath = Path.Combine(logDir, "immurok-service-.log");
 Log.Logger = new LoggerConfiguration()
     .ReadFrom.Configuration(builder.Configuration)
     .Enrich.FromLogContext()
+    .Enrich.With<ExceptionSummary>()
     .WriteTo.File(
         logPath,
         rollingInterval: RollingInterval.Day,
@@ -71,9 +72,9 @@ Log.Logger = new LoggerConfiguration()
         retainedFileCountLimit: 14,
         shared: true,
         flushToDiskInterval: TimeSpan.FromSeconds(2),
-        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {SourceContext}{NewLine}    {Message:lj}{NewLine}{Exception}")
+        outputTemplate: "{Timestamp:yyyy-MM-dd HH:mm:ss.fff} [{Level:u3}] {SourceContext}{NewLine}    {Message:lj}{ErrorType:l}{NewLine}")
     .WriteTo.Console(
-        outputTemplate: "{Timestamp:HH:mm:ss} [{Level:u3}] {Message:lj}{NewLine}{Exception}")
+        outputTemplate: "{Timestamp:HH:mm:ss} [{Level:u3}] {Message:lj}{ErrorType:l}{NewLine}")
     .CreateLogger();
 
 // 用 Serilog 取代默认日志提供程序（控制台/Debug/EventLog）。
@@ -136,3 +137,13 @@ finally
 // 上面的 --clear-credential 分支用了 return，顶级语句的入口点因此返回 int，
 // 末尾必须显式返回，否则 CS0161（并非所有代码路径都返回值）。
 return 0;
+
+// 异常消息和堆栈可能包含用户目录、外部输入和设备路径。两个输出端仅渲染类型与错误码。
+internal sealed class ExceptionSummary : Serilog.Core.ILogEventEnricher
+{
+    public void Enrich(Serilog.Events.LogEvent evt, Serilog.Core.ILogEventPropertyFactory factory)
+    {
+        if (evt.Exception is { } ex)
+            evt.AddOrUpdateProperty(factory.CreateProperty("ErrorType", $" ({ex.GetType().Name}, 0x{ex.HResult:X8})"));
+    }
+}

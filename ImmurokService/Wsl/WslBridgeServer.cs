@@ -227,7 +227,7 @@ public sealed class WslBridgeServer : IAsyncDisposable
             }
             else
             {
-                await _cli.RunAsync(conn, pre, ct).ConfigureAwait(false);
+                await _cli.RunAsync(conn, ct).ConfigureAwait(false);
             }
         }
         catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException)

@@ -128,7 +128,7 @@ public sealed class UserProfiles
                     if (value is null) { claims.Remove(sid.Value); if (File.Exists(path)) File.Delete(path); }
                     else { claims[sid.Value] = value; File.WriteAllText(path, value); }
                 }
-                catch (Exception ex) { _log.LogWarning(ex, "写设备认领失败: {Path}", path); }
+                catch (Exception ex) { _log.LogWarning(ex, "写设备认领失败"); }
             }
         }
     }
@@ -209,7 +209,7 @@ public sealed class UserProfiles
             var self = WindowsIdentity.GetCurrent().User;
             if (fileOwner is null || !(fileOwner.Equals(system) || fileOwner.Equals(admins) || (self is not null && fileOwner.Equals(self))))
             {
-                _log.LogWarning("旧 owner 文件属主可疑（{Owner}），忽略该文件: {Path}", fileOwner?.Value ?? "?", path);
+                _log.LogWarning("旧 owner 文件属主可疑，忽略该文件");
                 return null;
             }
 
@@ -218,7 +218,7 @@ public sealed class UserProfiles
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "读旧 owner 文件失败: {Path}", path);
+            _log.LogWarning(ex, "读旧 owner 文件失败");
             return null;
         }
     }

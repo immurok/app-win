@@ -41,7 +41,7 @@ internal static class TargetPicker
     private static IntPtr _hook = IntPtr.Zero;
     private static LowLevelMouseProc? _proc; // 保活委托，防被 GC
 
-    public static CapturedTarget? Pick(Window? owner)
+    public static CapturedTarget? Pick(Window? owner, bool button = false)
     {
         _frame = new DispatcherFrame();
         _confirm = false;
@@ -129,7 +129,7 @@ internal static class TargetPicker
             }
 
             POINT p = _lastPt;
-            var (exe, ctrl, isPass, win, rect) = WindowFieldCapture.SampleLight(p.X, p.Y);
+            var (exe, ctrl, isPass, win, rect) = WindowFieldCapture.SampleLight(p.X, p.Y, button);
             bool hasRect = rect.Width > 1 && rect.Height > 1 && exe != "(本工具)";
 
             // 高亮矩形贴合元素物理边界；无有效矩形时移出屏外。
@@ -192,7 +192,7 @@ internal static class TargetPicker
                 // 此刻只有目标应用在光标下，FromScreenPoint 命中的才是目标；否则会命中本工具覆盖层或弹回的本窗口 → 判空。
                 try { highlight.Hide(); } catch { }
                 try { card.Hide(); } catch { }
-                result = WindowFieldCapture.FromScreenPoint(_clickPt.X, _clickPt.Y);
+                result = WindowFieldCapture.FromScreenPoint(_clickPt.X, _clickPt.Y, button);
             }
         }
         finally

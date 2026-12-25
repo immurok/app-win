@@ -110,11 +110,8 @@ public sealed class CommandHandlers
                 emit = true; suppressed = e.Suppressed; return (now, 0);
             });
         if (!emit) return;
-        if (suppressed > 0)
-            _log.LogWarning("{Key}：调用方不可信，拒绝（{Caller} image={Image}；此前 {Interval} 分钟内另有 {Count} 次未记）",
-                key, caller?.ToString() ?? "unknown", image, (int)DenyLogInterval.TotalMinutes, suppressed);
-        else
-            _log.LogWarning("{Key}：调用方不可信，拒绝（{Caller} image={Image}）", key, caller?.ToString() ?? "unknown", image);
+        _log.LogWarning("调用方不可信，拒绝 IPC 请求（此前 {Interval} 分钟内另有 {Count} 次未记）",
+            (int)DenyLogInterval.TotalMinutes, suppressed);
     }
 
     private static string CommandKey(string[] parts)
@@ -175,7 +172,7 @@ public sealed class CommandHandlers
     /// <param name="caller">对端进程身份；取不到为 null。只用于拒绝，不用于放行。</param>
     public async Task<string> HandleAsync(string request, CallerIdentity? caller, CancellationToken ct)
     {
-        _log.LogDebug("IPC 请求: {Request}", request.Split(':')[0]);
+        _log.LogDebug("收到 IPC 请求");
         string[] parts = request.Split(IpcProtocol.Sep);
         string verb = parts[0];
 
@@ -216,12 +213,12 @@ public sealed class CommandHandlers
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             // 服务停止：INJECT:POLL 这类长轮询会被取消，是正常关停路径，不是异常。
-            _log.LogDebug("请求因服务停止而取消: {Verb}", verb);
+            _log.LogDebug("请求因服务停止而取消");
             return IpcProtocol.Error;
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "处理请求异常: {Verb}", verb);
+            _log.LogError(ex, "处理请求异常");
             return IpcProtocol.Error;
         }
     }

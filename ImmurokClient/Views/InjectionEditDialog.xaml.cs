@@ -30,6 +30,7 @@ public partial class InjectionEditDialog : FluentWindow
     private string _windowTitle = "";
     private bool _fieldWasPassword;
     private bool _hasCapture;
+    private InjectionSubmit? _button;
 
     private InjectionEditDialog(PasswordInjectionItem? existing, bool isNew)
     {
@@ -59,6 +60,8 @@ public partial class InjectionEditDialog : FluentWindow
             _windowTitle = existing.WindowTitle;
             _fieldWasPassword = existing.FieldWasPassword;
             _hasCapture = existing.HasTarget;
+            SubmitMode.SelectedIndex = (int)existing.Submit.Mode;
+            if (existing.Submit.Mode == InjectionSubmitMode.Button) _button = existing.Submit;
             PasswordInput.Password = PasswordInjectionStore.GetPassword(existing) ?? "";
         }
         else
@@ -87,6 +90,9 @@ public partial class InjectionEditDialog : FluentWindow
 
     private void UpdateCaptureUi()
     {
+        ButtonTarget.Text = _button is null ? T("inject.submit.hint")
+            : string.IsNullOrWhiteSpace(_button.Name) ? _button.AutomationId : _button.Name;
+        ButtonTarget.ToolTip = ButtonTarget.Text;
         if (_hasCapture)
         {
             NoCaptureText.Visibility = Visibility.Collapsed;
@@ -160,6 +166,7 @@ public partial class InjectionEditDialog : FluentWindow
         }
         ErrText.Visibility = Visibility.Collapsed;
 
+        if (!MatchesApp(cap.App)) _button = null;
         _appId = cap.App.ExePath;
         _publisher = cap.App.Publisher;
         _signature = cap.App.Thumbprint;
@@ -184,13 +191,42 @@ public partial class InjectionEditDialog : FluentWindow
         UpdateCaptureUi();
     }
 
+    private bool MatchesApp(AppIdentity app) => AppIdentity.Matches(new PasswordInjectionItem
+    {
+        AppId = _appId, Publisher = _publisher, PackageFamilyName = _packageFamilyName,
+        OriginalFilename = _originalFilename, ExeName = _exeName,
+    }, app, Kind);
+
+    private void OnPickButton(object sender, RoutedEventArgs e)
+    {
+        if (!_hasCapture) { Error(T("inject.submit.first")); return; }
+        var cap = TargetPicker.Pick(this, button: true);
+        Activate();
+        if (cap is null || !MatchesApp(cap.App) ||
+            (string.IsNullOrWhiteSpace(cap.FieldAutomationId) && string.IsNullOrWhiteSpace(cap.FieldName)))
+        {
+            Error(T("inject.submit.invalid"));
+            return;
+        }
+        _button = new(InjectionSubmitMode.Button, cap.FieldAutomationId, cap.FieldName);
+        ErrText.Visibility = Visibility.Collapsed;
+        UpdateCaptureUi();
+    }
+
     private void OnOkClick(object sender, RoutedEventArgs e)
     {
         // 只强制要求名称——即便没定位目标也允许保存成卡片，之后可再「编辑」补定位。
         if (string.IsNullOrWhiteSpace(NameBox.Text)) { Error(T("inject.need.name")); return; }
 
+        var mode = (InjectionSubmitMode)SubmitMode.SelectedIndex;
+        if (mode == InjectionSubmitMode.Button && _button is null)
+        {
+            Error(T("inject.submit.invalid"));
+            return;
+        }
         var item = new PasswordInjectionItem
         {
+            Submit = mode == InjectionSubmitMode.Button ? _button! : new(mode),
             Id = _id,
             Name = NameBox.Text.Trim(),
             AppId = _appId,

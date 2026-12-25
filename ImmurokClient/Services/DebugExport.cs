@@ -54,7 +54,12 @@ public static class DebugExport
                 using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
                 {
                     using (var w = OpenEntry(zip, LogEntryName)) WriteLogs(w, personal);
-                    using (var w = OpenEntry(zip, InfoEntryName)) w.Write(info);
+                    using (var w = OpenEntry(zip, InfoEntryName))
+                    {
+                        var sanitizer = new LogSanitizer(personal);
+                        using var reader = new StringReader(info);
+                        while (reader.ReadLine() is { } line) w.WriteLine(sanitizer.Line(line));
+                    }
                 }
                 File.Move(tmp, zipPath, overwrite: true);
             }
@@ -197,7 +202,6 @@ public static class DebugExport
         Row(".NET runtime", Environment.Version.ToString());
         Row("System UI language", CultureInfo.InstalledUICulture.Name);
         Row("User UI language", CultureInfo.CurrentUICulture.Name);
-        Row("Computer model", Try(ComputerModel));
         Row("Session", Try(() => GetSystemMetrics(SmRemoteSession) != 0 ? "Remote Desktop" : "Console"));
 
         Section("Account");
@@ -240,7 +244,6 @@ public static class DebugExport
             row("Device connected", YesNo(connected));
             if (!connected && st.Length >= 3 && st[2].TrimStart(IpcProtocol.Sep).Length > 0)
                 row("Not connected because", st[2].TrimStart(IpcProtocol.Sep));
-            if (connected && st.Length >= 3) row("Device name", st[2]);
 
             string? info = await AppServices.Pipe.InfoAsync().ConfigureAwait(false);
             // INFO -> OK:<paired>:<battery 或 -1>:<fw 或 ->:<fpcount>
@@ -252,7 +255,6 @@ public static class DebugExport
                     row("Device paired with this PC", p[1] == "1" ? "yes" : "no");
                     row("Device battery", p[2] == "-1" ? "unknown" : p[2] + "%");
                     row("Device firmware", p[3] == "-" ? "unknown" : p[3]);
-                    row("Enrolled fingerprints", p[4]);
                 }
             }
 
@@ -273,10 +275,6 @@ public static class DebugExport
                 string[] p = feat.Split(IpcProtocol.Sep);
                 if (p.Length >= 2) row("Fingerprint unlock", p[1] == "1" ? "on" : "off");
             }
-            string? pass = await AppServices.Pipe.PassStatusAsync().ConfigureAwait(false);
-            if (pass is not null && pass.StartsWith(IpcProtocol.Ok))
-                row("Sign-in password saved", pass.Contains("CONFIGURED") ? "yes" : "no");
-
             string? sec = await AppServices.Pipe.SecurityStatusAsync().ConfigureAwait(false);
             // OK:cp_pipe=..;service_pipe=..;caller_check=..;data_acl=..;pairing_scope=..;owner=set|unset
             if (sec is not null && sec.StartsWith(IpcProtocol.Ok + IpcProtocol.Sep))
@@ -301,16 +299,6 @@ public static class DebugExport
         // 注册表里的 ProductName 在 Windows 11 上仍写着 "Windows 10"，按内部版本号自己判断。
         string name = v.Build >= 22000 ? "Windows 11" : "Windows 10";
         return $"{name} {edition} {display} (build {v.Build}{(ubr is null ? "" : "." + ubr)})";
-    }
-
-    /// <summary>整机厂商 + 型号。用来认虚拟机（Parallels / VMware / Hyper-V 的蓝牙行为不一样）；不含序列号。</summary>
-    private static string? ComputerModel()
-    {
-        using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
-        using var key = hklm.OpenSubKey(@"HARDWARE\DESCRIPTION\System\BIOS");
-        string? maker = key?.GetValue("SystemManufacturer") as string;
-        string? model = key?.GetValue("SystemProductName") as string;
-        return string.Join(" ", new[] { maker, model }.Where(s => !string.IsNullOrWhiteSpace(s)));
     }
 
     // ---- 账户 ----
@@ -406,9 +394,7 @@ public static class DebugExport
     private const string KeyDriverDate = "{a8b865dd-2e3d-4094-ad97-e593a70c75d6} 2";
     private const string KeyDriverVersion = "{a8b865dd-2e3d-4094-ad97-e593a70c75d6} 3";
     private const string KeyDriverProvider = "{a8b865dd-2e3d-4094-ad97-e593a70c75d6} 9";
-    private const string KeyName = "System.ItemNameDisplay";
     private const string KeyManufacturer = "{a45c254e-df1c-4efd-8020-67d146a850e0} 13"; // DEVPKEY_Device_Manufacturer
-    private const string KeyHardwareIds = "System.Devices.HardwareIds";
     private const string KeyInstanceId = "System.Devices.DeviceInstanceId";
     // DEVPKEY_Bluetooth_RadioLmpVersion（同一 fmtid 的 pid 1 是蓝牙地址，故意不取）。
     private const string KeyLmpVersion = "{a92f26ca-eda7-4b1d-9db2-27b68aa5a2eb} 4";
@@ -446,7 +432,7 @@ public static class DebugExport
     }
 
     /// <summary>
-    /// 适配器的名称、厂商、驱动、硬件 ID。<paramref name="interfaceId"/> 是设备接口路径（里面带蓝牙地址），
+    /// 适配器的厂商和驱动信息。<paramref name="interfaceId"/> 是设备接口路径（里面带蓝牙地址），
     /// 只用来找到设备节点，本身不写进输出；设备实例路径同理（USB 适配器的实例路径末段常是序列号 / 地址）。
     /// </summary>
     private static async Task AppendAdapterHardwareAsync(string interfaceId, Action<string, string?> row)
@@ -462,15 +448,12 @@ public static class DebugExport
 
             PnpObject dev = await PnpObject.CreateFromIdAsync(PnpObjectType.Device, instanceId, new[]
             {
-                KeyName, KeyManufacturer, KeyHardwareIds, KeyDriverProvider, KeyDriverVersion, KeyDriverDate, KeyLmpVersion,
+                KeyManufacturer, KeyDriverProvider, KeyDriverVersion, KeyDriverDate, KeyLmpVersion,
             });
             string? Str(string k) => dev.Properties.TryGetValue(k, out object? v) ? v as string : null;
 
-            row("Adapter", Str(KeyName));
+            row("Adapter", "present");
             row("Manufacturer", Str(KeyManufacturer));
-            // 硬件 ID 只有厂商 / 产品 / 修订号（USB\VID_8087&PID_0033&REV_0000），认芯片型号用。
-            if (dev.Properties.TryGetValue(KeyHardwareIds, out object? ids) && ids is string[] { Length: > 0 } hw)
-                row("Hardware ID", string.Join(", ", hw.Take(2)));
             row("Bus", instanceId.Split('\\')[0]);
             row("Driver provider", Str(KeyDriverProvider));
             row("Driver version", Str(KeyDriverVersion));

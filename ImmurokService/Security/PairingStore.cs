@@ -99,7 +99,7 @@ public sealed class PairingStore
             }
             catch (Exception ex)
             {
-                _log.LogError(ex, "DPAPI 写入失败: {Path}", path);
+                _log.LogError(ex, "DPAPI 写入失败");
                 return false;
             }
         }
@@ -126,7 +126,7 @@ public sealed class PairingStore
                     {
                         if (!_warnedUnreadable)
                         {
-                            _log.LogError(ex, "配对数据用当前服务账户解不开（服务账户被改过？），需要重新配对: {Path}", path);
+                            _log.LogError(ex, "配对数据用当前服务账户解不开（服务账户被改过？），需要重新配对");
                             _warnedUnreadable = true;
                         }
                         return (null, Scope.Unreadable);
@@ -143,7 +143,7 @@ public sealed class PairingStore
                 {
                     if (!_warnedUnreadable)
                     {
-                        _log.LogError(ex, "既有配对数据解不开，需要重新配对: {Path}", path);
+                        _log.LogError(ex, "既有配对数据解不开，需要重新配对");
                         _warnedUnreadable = true;
                     }
                     return (null, Scope.Unreadable);
@@ -153,7 +153,7 @@ public sealed class PairingStore
             }
             catch (Exception ex)
             {
-                _log.LogError(ex, "DPAPI 读取失败: {Path}", path);
+                _log.LogError(ex, "DPAPI 读取失败");
                 return (null, Scope.Unreadable);
             }
         }
@@ -182,7 +182,7 @@ public sealed class PairingStore
             byte[] back = ProtectedData.Unprotect(enc, Entropy, DataProtectionScope.CurrentUser);
             if (!CryptographicOperations.FixedTimeEquals(back, plain))
             {
-                _log.LogError("DPAPI 迁移验证失败（解回来的内容不一致），保留原文件: {Path}", path);
+                _log.LogError("DPAPI 迁移验证失败（解回来的内容不一致），保留原文件");
                 return false;
             }
 
@@ -192,12 +192,12 @@ public sealed class PairingStore
             if (File.Exists(backup)) File.Delete(backup);
             File.Move(path, backup);
             File.Move(tmp, path);
-            _log.LogInformation("DPAPI 作用域已从 LocalMachine 迁移到 CurrentUser（旧文件保留为 .machine）: {Path}", path);
+            _log.LogInformation("DPAPI 作用域已从 LocalMachine 迁移到 CurrentUser（旧文件保留为 .machine）");
             return true;
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "DPAPI 迁移失败，保留原文件: {Path}", path);
+            _log.LogError(ex, "DPAPI 迁移失败，保留原文件");
             return false;
         }
     }
@@ -216,6 +216,6 @@ public sealed class PairingStore
     private void TryDelete(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); }
-        catch (Exception ex) { _log.LogWarning(ex, "删除失败: {Path}", path); }
+        catch (Exception ex) { _log.LogWarning(ex, "删除失败"); }
     }
 }

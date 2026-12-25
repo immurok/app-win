@@ -331,7 +331,7 @@ public sealed class SshAgentServer : IAsyncDisposable
         if (idx is null) { await RefreshIdentitiesAsync(); idx = FindIdx(keyBlob); }
         if (idx is null) { _log.LogWarning("SSH 签名：未找到匹配密钥"); await SendFailAsync(pipe, ct); return; }
 
-        _log.LogInformation("SSH 签名请求：槽 {Idx}，{Len} 字节（请触摸指纹）", idx, data.Length);
+        _log.LogDebug("SSH 签名请求（请触摸指纹）");
 
         byte[] hash = SHA256.HashData(data);
 

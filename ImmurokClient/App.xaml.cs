@@ -242,7 +242,7 @@ public partial class App : Application
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "immurok");
             System.IO.Directory.CreateDirectory(dir);
             System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "client-error.log"),
-                $"[{DateTime.Now:O}] {args.Exception}\n\n");
+                $"[{DateTime.Now:O}] {args.Exception.GetType().Name} (0x{args.Exception.HResult:X8})\n{new System.Diagnostics.StackTrace(args.Exception, false)}\n\n");
         }
         catch { /* 记录失败就算了 */ }
 

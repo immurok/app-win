@@ -133,7 +133,7 @@ public sealed class Worker : BackgroundService
 
                 if (locked && DateTime.UtcNow < _preAuthUntil)
                 {
-                    _log.LogInformation("预授权窗口内检测到锁屏，触发解锁");
+                    _log.LogDebug("预授权窗口内检测到锁屏，触发解锁");
                     _preAuthUntil = DateTime.MinValue;
                     TryUnlock();
                 }
@@ -309,7 +309,7 @@ public sealed class Worker : BackgroundService
 
         bool ok = _unlocker.Unlock(username, password);
         if (ok) _lastAuthFlow = DateTime.UtcNow; // 抑制紧随其后的 0x23 长按锁屏
-        _log.LogInformation("解锁触发结果: {Ok}", ok);
+        _log.LogDebug("解锁触发结果: {Ok}", ok);
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)

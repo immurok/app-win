@@ -4,6 +4,7 @@
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  xmlns:loc="clr-namespace:ImmurokClient.Localization"
                  Width="460"
+                 MaxHeight="{Binding Source={x:Static SystemParameters.WorkArea}, Path=Height}"
                  SizeToContent="Height"
                  ResizeMode="NoResize"
                  ExtendsContentIntoTitleBar="True"
@@ -18,7 +19,8 @@
 
         <ui:TitleBar Grid.Row="0" x:Name="Titlebar" ShowMaximize="False" ShowMinimize="False" />
 
-        <StackPanel Grid.Row="1" Margin="24,8,24,24">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="24,8,24,24">
             <!-- 名称 -->
             <TextBlock Text="{loc:Tr inject.f.name}" Style="{StaticResource FieldLabel}" />
             <ui:TextBox x:Name="NameBox" PlaceholderText="{loc:Tr inject.f.name.ph}" />
@@ -71,6 +73,30 @@
             <TextBlock Text="{loc:Tr inject.f.password}" Style="{StaticResource FieldLabel}" Margin="0,16,0,4" />
             <ui:PasswordBox x:Name="PasswordInput" PlaceholderText="{loc:Tr inject.f.password.ph}" />
 
+            <TextBlock Text="{loc:Tr inject.submit}" Style="{StaticResource FieldLabel}" Margin="0,16,0,4" />
+            <ComboBox x:Name="SubmitMode" HorizontalAlignment="Stretch" SelectedIndex="1"
+                      AutomationProperties.Name="{loc:Tr inject.submit}">
+                <ComboBoxItem Content="{loc:Tr inject.submit.auto}" />
+                <ComboBoxItem Content="{loc:Tr inject.submit.enter}" />
+                <ComboBoxItem Content="{loc:Tr inject.submit.button}" />
+            </ComboBox>
+            <DockPanel Margin="0,8,0,0">
+                <DockPanel.Style>
+                    <Style TargetType="DockPanel">
+                        <Setter Property="Visibility" Value="Collapsed" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding SelectedIndex, ElementName=SubmitMode}" Value="2">
+                                <Setter Property="Visibility" Value="Visible" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </DockPanel.Style>
+                <ui:Button DockPanel.Dock="Right" Margin="12,0,0,0" Content="{loc:Tr inject.submit.pick}"
+                           Click="OnPickButton" />
+                <TextBlock x:Name="ButtonTarget" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           Style="{StaticResource Caption}" TextWrapping="NoWrap" />
+            </DockPanel>
+
             <TextBlock x:Name="ErrText" Style="{StaticResource CaptionCritical}"
                        Margin="0,10,0,0" Visibility="Collapsed" />
 
@@ -81,5 +107,6 @@
                            Click="OnCancelClick" />
             </StackPanel>
         </StackPanel>
+        </ScrollViewer>
     </Grid>
 </ui:FluentWindow>

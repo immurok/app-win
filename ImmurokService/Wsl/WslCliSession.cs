@@ -45,11 +45,11 @@ public sealed class WslCliSession
         _keys = keys;
     }
 
-    internal async Task RunAsync(HvSocketStream stream, WslPreamble pre, CancellationToken ct)
+    internal async Task RunAsync(HvSocketStream stream, CancellationToken ct)
     {
         string? request = await ReadRequestAsync(stream, ct).ConfigureAwait(false);
         if (request is null) return;
-        string response = await DispatchAsync(request, stream, pre, ct).ConfigureAwait(false);
+        string response = await DispatchAsync(request, stream, ct).ConfigureAwait(false);
         if (!response.EndsWith('\n')) response += "\n";
         await stream.WriteAsync(Encoding.UTF8.GetBytes(response), ct).ConfigureAwait(false);
     }
@@ -86,7 +86,7 @@ public sealed class WslCliSession
         return (nl >= 0 ? text[..nl] : text).Trim('\r', ' ');
     }
 
-    private async Task<string> DispatchAsync(string cmd, HvSocketStream stream, WslPreamble pre, CancellationToken ct)
+    private async Task<string> DispatchAsync(string cmd, HvSocketStream stream, CancellationToken ct)
     {
         if (cmd == "STATUS")
             return _ble.IsConnected ? "OK:CONNECTED" : "OK:DISCONNECTED";
@@ -101,20 +101,19 @@ public sealed class WslCliSession
         {
             // AUTH:<user>:<service>。user 不参与判断（WSL 内所有用户都是同一个 Windows 用户），也不进日志。
             string[] parts = cmd.Split(':');
-            string service = parts.Length >= 3 ? parts[2] : "?";
             if (!_ble.IsConnected) return "DENY:NOT_CONNECTED";
             if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _preAuthUntilTicks))
             {
                 Interlocked.Exchange(ref _preAuthUntilTicks, 0); // 一次触摸只顶一次 sudo
-                _log.LogInformation("WSL {Distro}：{Service} 认证命中预授权窗口", pre.Distro, Short(service));
+                _log.LogInformation("WSL 认证命中预授权窗口");
                 return "OK:PRE_AUTH";
             }
-            _log.LogInformation("WSL {Distro}：{Service} 认证请求（请触摸指纹）", pre.Distro, Short(service));
+            _log.LogInformation("WSL 认证请求（请触摸指纹）");
             // 第四段 "hints"：PAM 模块声明自己认识 RETRY 进度行（app-linux-rs pam/auth_reply.h）。
             // 没声明的旧模块把收到的第一条消息当最终应答，发 RETRY 给它等于直接判拒，所以只对声明了的发。
             bool wantsRetry = parts.Length >= 4 && parts[3] == "hints";
             var outcome = await GateAsync(stream, ct, wantsRetry).ConfigureAwait(false);
-            _log.LogInformation("WSL {Distro}：{Service} 认证结果 {Outcome}", pre.Distro, Short(service), outcome);
+            _log.LogInformation("WSL 认证结果 {Outcome}", outcome);
             return outcome == BleManager.GateOutcome.Ok ? "OK:AUTHENTICATED" : "DENY:FP_DENIED";
         }
 
@@ -127,9 +126,9 @@ public sealed class WslCliSession
                 return "DENY:SERVICE_DISABLED";
             }
             if (!_ble.IsConnected) return "ERROR:NOT_CONNECTED";
-            _log.LogInformation("WSL {Distro}：imk agent 授权请求（请触摸指纹）", pre.Distro);
+            _log.LogInformation("WSL imk agent 授权请求（请触摸指纹）");
             var outcome = await GateAsync(stream, ct).ConfigureAwait(false);
-            _log.LogInformation("WSL {Distro}：imk agent 授权结果 {Outcome}", pre.Distro, outcome);
+            _log.LogInformation("WSL imk agent 授权结果 {Outcome}", outcome);
             if (outcome != BleManager.GateOutcome.Ok) return "DENY:REJECTED";
             Interlocked.Exchange(ref _preAuthUntilTicks, (DateTime.UtcNow + PreAuthWindow).Ticks);
             return "OK:APPROVED";
@@ -220,17 +219,5 @@ public sealed class WslCliSession
         }
         catch (OperationCanceledException) { /* 门正常结束 */ }
         catch { if (!ct.IsCancellationRequested) _ = _ble.CancelGateAsync(); }
-    }
-
-    /// <summary>PAM 服务名进日志前收紧（它来自 WSL 侧，不可信）。</summary>
-    private static string Short(string s)
-    {
-        var sb = new StringBuilder(Math.Min(s.Length, 32));
-        foreach (char c in s)
-        {
-            if (sb.Length >= 32) break;
-            sb.Append(char.IsLetterOrDigit(c) || c is '-' or '_' ? c : '?');
-        }
-        return sb.ToString();
     }
 }

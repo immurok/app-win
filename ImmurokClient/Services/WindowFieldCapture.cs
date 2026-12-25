@@ -26,10 +26,10 @@ public sealed record CapturedTarget(
 public static class WindowFieldCapture
 {
     /// <summary>从物理屏幕坐标定位元素并抽取目标信息；失败返回 null。</summary>
-    public static CapturedTarget? FromScreenPoint(double x, double y)
+    public static CapturedTarget? FromScreenPoint(double x, double y, bool button = false)
     {
         AutomationElement? el;
-        try { el = AutomationElement.FromPoint(new System.Windows.Point(x, y)); }
+        try { el = ElementAt(new System.Windows.Point(x, y), button); }
         catch { return null; }
         if (el is null) return null;
 
@@ -60,11 +60,11 @@ public static class WindowFieldCapture
     }
 
     /// <summary>轻量采样光标下的元素（不算签名），供定位时的高亮框 + 信息卡实时显示。rect 为元素物理边界矩形。</summary>
-    public static (string exe, string ctrl, bool isPassword, string window, System.Windows.Rect rect) SampleLight(double x, double y)
+    public static (string exe, string ctrl, bool isPassword, string window, System.Windows.Rect rect) SampleLight(double x, double y, bool button = false)
     {
         try
         {
-            var el = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+            var el = ElementAt(new System.Windows.Point(x, y), button);
             if (el is null) return ("", "", false, "", System.Windows.Rect.Empty);
             var c = el.Current;
             string ctrl = c.ControlType?.ProgrammaticName ?? "";
@@ -97,6 +97,21 @@ public static class WindowFieldCapture
         }
         catch { /* 树遍历失败就留空 */ }
         return "";
+    }
+
+    internal static AutomationElement? ElementAt(System.Windows.Point point, bool button)
+    {
+        var el = AutomationElement.FromPoint(point);
+        if (!button) return el;
+        // A button's label or icon may be a separate UIA element.
+        for (int depth = 0; el != null && depth < 8; depth++)
+        {
+            var type = el.Current.ControlType;
+            if (type == ControlType.Button) return el;
+            if (type == ControlType.Window) break;
+            el = TreeWalker.ControlViewWalker.GetParent(el);
+        }
+        return null;
     }
 
     // ---- 取目标进程 exe 路径（跨进程，同一用户即可） ----

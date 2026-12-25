@@ -48,6 +48,7 @@ public sealed class PasswordInjectionItem
     public string FieldClassName { get; set; } = "";
     public string WindowTitle { get; set; } = "";
     public bool FieldWasPassword { get; set; }
+    public InjectionSubmit Submit { get; set; } = new();
 
     // 专属密码：DPAPI(CurrentUser) 加密后的 base64；磁盘上永不出现明文
     public string PasswordProtected { get; set; } = "";

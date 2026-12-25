@@ -57,6 +57,8 @@ public static class InjectionEngine
 
         var (field, _) = FindPasswordField(hwnd, pid, item);
         if (field is null) return "no-field";
+        bool StillForeground() => GetForegroundWindow() == hwnd && AppIdentity.ResolveHostPid(hwnd) == pid;
+        if (!StillForeground()) return "foreground-changed";
 
         // 取字段位置/可见性，供回退方案（点击密码框中心再键入）使用。
         bool foff = true;
@@ -101,14 +103,72 @@ public static class InjectionEngine
             }
 
             System.Threading.Thread.Sleep(100); // 给焦点/光标切换留点时间
-            TypeUnicode(pw);
+            if (!StillForeground() || !TypeUnicode(pw, hwnd, field)) return "typing-failed";
         }
 
-        // 填好后自动提交：找到「解锁/确定」这类主按钮并触发；找不到明确按钮就退回敲一次 Enter。
         System.Threading.Thread.Sleep(150);
-        TrySubmit(hwnd);
+        if (!StillForeground()) return "foreground-changed";
+        switch (item.Submit.Mode)
+        {
+            case InjectionSubmitMode.Enter:
+                PressEnter();
+                break;
+            case InjectionSubmitMode.Button:
+                if (!SubmitButton(hwnd, item.Submit, StillForeground)) return "button-unavailable";
+                break;
+            case InjectionSubmitMode.Automatic:
+                TrySubmit(hwnd);
+                break;
+            default:
+                return "unknown-submit-mode";
+        }
 
         return valueSet ? "ok-value" : "ok-typed";
+    }
+
+    private static bool SubmitButton(IntPtr hwnd, InjectionSubmit target, Func<bool> stillForeground)
+    {
+        try
+        {
+            // Some apps enable Next asynchronously after validating the field.
+            for (int attempt = 0; attempt < 4 && stillForeground(); attempt++)
+            {
+                var root = AutomationElement.FromHandle(hwnd);
+                var buttons = root.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+                AutomationElement? match = null;
+                foreach (AutomationElement button in buttons)
+                {
+                    var c = button.Current;
+                    if (c.IsOffscreen || !target.Matches(c.AutomationId, c.Name)) continue;
+                    if (match != null) return false;
+                    match = button;
+                }
+                if (match == null || !match.Current.IsEnabled)
+                {
+                    if (attempt < 3) System.Threading.Thread.Sleep(100);
+                    continue;
+                }
+                if (match.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern) &&
+                    pattern is InvokePattern invoke)
+                {
+                    if (!stillForeground()) return false;
+                    invoke.Invoke();
+                    return true;
+                }
+
+                // Only click if the hit test still resolves to the selected button.
+                if (!match.TryGetClickablePoint(out var point)) return false;
+                var hit = WindowFieldCapture.ElementAt(point, button: true);
+                if (hit == null || !Automation.Compare(hit, match) || !stillForeground() ||
+                    !SetCursorPos((int)point.X, (int)point.Y)) return false;
+                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, IntPtr.Zero);
+                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, IntPtr.Zero);
+                return true;
+            }
+        }
+        catch { /* The window or control may have disappeared. Never submit twice. */ }
+        return false;
     }
 
     private static readonly string[] CancelWords =
@@ -258,21 +318,30 @@ public static class InjectionEngine
     [StructLayout(LayoutKind.Sequential)]
     private struct INPUT { public uint type; public InputUnion U; }
     [StructLayout(LayoutKind.Explicit)]
-    private struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; }
+    private struct InputUnion
+    {
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        // SendInput requires the size of the full native union even for Enter.
+        [FieldOffset(0)] public MOUSEINPUT mi;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public IntPtr dwExtraInfo; }
     [StructLayout(LayoutKind.Sequential)]
     private struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
-    private static void TypeUnicode(string s)
+    private static bool TypeUnicode(string s, IntPtr hwnd, AutomationElement field)
     {
         foreach (char c in s)
         {
+            if (GetForegroundWindow() != hwnd || !field.Current.HasKeyboardFocus) return false;
             var inputs = new[] { MakeKey(c, false), MakeKey(c, true) };
-            SendInput(2, inputs, Marshal.SizeOf<INPUT>());
+            if (SendInput(2, inputs, Marshal.SizeOf<INPUT>()) != 2) return false;
             System.Threading.Thread.Sleep(6); // 部分应用会丢弃过快的合成输入
         }
+        return true;
     }
 
     // ---- 鼠标点击（把光标/键盘焦点压进目标字段） ----

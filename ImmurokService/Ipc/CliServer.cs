@@ -146,7 +146,7 @@ public sealed class CliServer : IAsyncDisposable
         if ((cmd == "CANCEL" || cmd.StartsWith("APPROVE:", StringComparison.Ordinal))
             && _policy.Classify(caller) != CallerKind.TrustedClient)
         {
-            _log.LogWarning("imk 命令被拒：调用方不可信（{Caller} image={Image}）", caller?.ToString() ?? "unknown", caller?.ImagePath ?? "?");
+            _log.LogWarning("imk 命令被拒：调用方不可信");
             return "ERROR:CALLER_NOT_TRUSTED";
         }
 

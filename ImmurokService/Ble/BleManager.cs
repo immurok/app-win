@@ -70,7 +70,7 @@ public sealed partial class BleManager : IAsyncDisposable
     private readonly SemaphoreSlim _connectGate = new(1, 1);
 
     // ---- 新配对设备插队 ----
-    // 全量探测是串行占着 _connectGate 做的，不在身边的鼠标/手柄每台要等到连接超时（最长 2×20 s）。
+    // An offline IK-1 can hold the gate until its connection attempt times out.
     // 用户此时在系统蓝牙里配上 immurok，watcher 的 Added 只能排在后面——0.7.4 实测从配对到连上 54 s。
     // 所以枚举完成之后才出现的设备走优先通道：打断在途的普通探测（仅限「识别是不是 immurok」阶段，
     // 认出来之后的建链不打断），普通探测在有优先者等待时不去抢锁。
@@ -104,6 +104,10 @@ public sealed partial class BleManager : IAsyncDisposable
     private int _scanRounds;
     /// <summary>上次成功连上的设备 id，跨断开保留，用于优先探测。</summary>
     private string? _lastKnownDeviceId;
+    private readonly ImmurokCandidates _candidates = new();
+
+    private bool IsCandidate(string id) =>
+        _candidates.Matches(id, _profiles.ActiveDeviceId, _lastKnownDeviceId);
 
     /// <summary>
     /// 连接路径上每个 WinRT 调用的上限。这些调用本身没有超时：蓝牙在调用途中断电
@@ -288,11 +292,11 @@ public sealed partial class BleManager : IAsyncDisposable
     {
         if (_watcher is not null) return;
 
-        // 选择器：已配对的 BLE 设备。逐个探测是否暴露 immurok 服务。
+        // Enumerate local pairing records. Only IK-1 candidates may start GATT discovery.
         string selector = BluetoothLEDevice.GetDeviceSelectorFromPairingState(true);
         _watcher = DeviceInformation.CreateWatcher(
             selector,
-            new[] { "System.Devices.Aep.IsConnected" },
+            new[] { AepIsConnected, DisplayNameProperty },
             DeviceInformationKind.AssociationEndpoint);
 
         _watcher.Added += OnDeviceAdded;
@@ -513,6 +517,30 @@ public sealed partial class BleManager : IAsyncDisposable
     }
 
     private const string AepIsConnected = "System.Devices.Aep.IsConnected";
+    private const string DisplayNameProperty = "System.ItemNameDisplay";
+    private const string EndpointContainer = "System.Devices.Aep.ContainerId";
+    private const string InterfaceContainer = "System.Devices.ContainerId";
+
+    private static Guid ContainerOf(DeviceInformation info, string property) =>
+        info.Properties.TryGetValue(property, out var value) && value is Guid id ? id : Guid.Empty;
+
+    private async Task<HashSet<Guid>> ReadServiceContainersAsync()
+    {
+        try
+        {
+            // Enumerate installed interfaces only. Opening a BluetoothLEDevice here
+            // could initiate a connection to an unrelated peripheral.
+            string selector = GattDeviceService.GetDeviceSelectorFromUuid(BleConstants.ImmurokService);
+            var interfaces = await Bounded(DeviceInformation.FindAllAsync(
+                selector, new[] { InterfaceContainer }), timeoutMs: 1000);
+            return interfaces.Select(i => ContainerOf(i, InterfaceContainer)).ToHashSet();
+        }
+        catch (Exception ex)
+        {
+            _log.LogDebug("GATT interface lookup failed: {Error}", ex.GetType().Name);
+            return new();
+        }
+    }
 
     /// <summary>
     /// 枚举已配对 BLE 设备，探测 immurok 服务并尝试连接。
@@ -533,17 +561,26 @@ public sealed partial class BleManager : IAsyncDisposable
         {
             string selector = BluetoothLEDevice.GetDeviceSelectorFromPairingState(true);
             DeviceInformationCollection infos = await Bounded(DeviceInformation.FindAllAsync(
-                selector, new[] { AepIsConnected }));
+                selector, new[] { AepIsConnected, EndpointContainer }));
+
+            var containers = await ReadServiceContainersAsync();
+            foreach (var info in infos)
+            {
+                _candidates.ObserveService(info.Id, ContainerOf(info, EndpointContainer), containers);
+                _candidates.Observe(info.Id, info.Name);
+            }
 
             // 当前用户认领的那台最优先，其次是上次连上的：稳态下一次就命中，不必把耳机鼠标挨个做服务发现。
             string? claimed = _profiles.ActiveDeviceId;
             var ordered = infos.OrderByDescending(i => i.Id == claimed)
-                .ThenByDescending(i => i.Id == _lastKnownDeviceId).ToList();
+                .ThenByDescending(i => i.Id == _lastKnownDeviceId)
+                .ThenByDescending(i => _candidates.HasService(i.Id)).ToList();
 
             int probed = 0;
             foreach (DeviceInformation info in ordered)
             {
                 if (_connected) break;
+                if (!IsCandidate(info.Id)) continue;
                 bool aepConnected = info.Properties.TryGetValue(AepIsConnected, out object? v) && v is true;
                 if (!probeAll && !aepConnected) continue;
                 // 系统蓝牙里连着、却因为记在别的账户名下而不去连的设备：记个时间，界面据此换一句提示
@@ -551,7 +588,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 if (aepConnected && _profiles.CheckConnect(info.Id) == UserProfiles.ConnectVerdict.ClaimedByOther)
                     Volatile.Write(ref _claimedSkipTick, Environment.TickCount64);
                 probed++;
-                await TryConnectDeviceAsync(info.Id, info.Name);
+                await TryConnectDeviceAsync(info.Id);
             }
 
             _log.Log(lvl, "已配对 BLE 设备 {Count} 台，探测 {Probed} 台（probeAll={All}）",
@@ -574,13 +611,16 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private async void OnDeviceAdded(DeviceWatcher sender, DeviceInformation info)
     {
+        if (!ReferenceEquals(sender, _watcher)) return;
+        _candidates.Observe(info.Id, info.Name);
+        if (!IsCandidate(info.Id)) return;
         if (_connected) return;
         // 初始枚举期间的 Added 是既有设备（与启动全探重复），照常排队；
         // 枚举结束后才冒出来的是用户刚在系统蓝牙里配对的，插队。
         bool fresh = _watcherEnumerated && ReferenceEquals(sender, _watcher);
         // 不记设备名：这时还不知道它是不是 immurok，用户别的蓝牙设备的名字（常带人名）不该进日志。
         if (fresh) _log.LogInformation("检测到新配对的 BLE 设备，优先探测");
-        await TryConnectDeviceAsync(info.Id, info.Name, priority: fresh);
+        await TryConnectDeviceAsync(info.Id, priority: fresh);
     }
 
     /// <summary>打断在途的普通探测（识别阶段），给优先连接腾出 _connectGate。正在探的就是同一台时不打断。</summary>
@@ -595,9 +635,13 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private async void OnDeviceUpdated(DeviceWatcher sender, DeviceInformationUpdate update)
     {
+        if (!ReferenceEquals(sender, _watcher)) return;
+        if (update.Properties.TryGetValue(DisplayNameProperty, out var name))
+            _candidates.Observe(update.Id, name as string);
+        if (!IsCandidate(update.Id)) return;
         // 设备从断开变为已连接时，尝试接上。
         if (_connected) return;
-        await TryConnectDeviceAsync(update.Id, null);
+        await TryConnectDeviceAsync(update.Id);
         if (_connected) return;
 
         // 设备刚被 Windows 拉起（IsConnected 变 true）这一下常常接不上：链路还在加密 / GATT 忙。
@@ -614,6 +658,8 @@ public sealed partial class BleManager : IAsyncDisposable
 
     private void OnDeviceRemoved(DeviceWatcher sender, DeviceInformationUpdate update)
     {
+        if (!ReferenceEquals(sender, _watcher)) return;
+        _candidates.Remove(update.Id);
         if (_connected && update.Id == _connectedDeviceId)
         {
             _log.LogWarning("已连接的 immurok 设备被移除");
@@ -625,7 +671,7 @@ public sealed partial class BleManager : IAsyncDisposable
     /// 尝试把某个已配对设备当作 immurok 连接：打开设备 → 查 immurok 服务 UUID →
     /// 若存在则认定为目标设备，拿 CMD/RSP 特征并订阅通知。
     /// </summary>
-    private async Task TryConnectDeviceAsync(string deviceId, string? name, bool priority = false)
+    private async Task TryConnectDeviceAsync(string deviceId, bool priority = false)
     {
         if (priority)
         {
@@ -661,7 +707,7 @@ public sealed partial class BleManager : IAsyncDisposable
         bool adopted = false;
         try
         {
-            if (_connected) return;
+            if (_connected || !IsCandidate(deviceId)) return;
             // 别的用户认领的设备不碰；控制台上还没人登录时谁的也不连（见 UserProfiles）。
             UserProfiles.ConnectVerdict verdict = _profiles.CheckConnect(deviceId);
             if (verdict != UserProfiles.ConnectVerdict.Allowed)
@@ -709,7 +755,7 @@ public sealed partial class BleManager : IAsyncDisposable
             // 无 immurok 服务 = 不是我们的设备。
             if (service is null) return;
 
-            _log.LogInformation("找到 immurok 设备: {Name} ({Id})", device.Name, deviceId);
+            _log.LogInformation("找到 immurok 设备");
 
             // 请求对该 GATT 服务的访问（部分场景下不请求会拿不到特征）。
             try
@@ -786,21 +832,21 @@ public sealed partial class BleManager : IAsyncDisposable
                 catch (Exception ex) { _log.LogWarning(ex, "OTA 特征发现失败（不影响主功能）"); }
             }
 
-            _log.LogInformation("已连接 immurok: {Name}", DeviceName);
+            _log.LogInformation("已连接 immurok");
             ConnectionChanged?.Invoke(true);
             StartKeyCheck();
         }
         catch (OperationCanceledException) when (probeCts is { IsCancellationRequested: true })
         {
-            _log.LogDebug("探测让位给新配对的设备，本轮跳过: {Id}", deviceId);
+            _log.LogDebug("探测让位给新配对的设备，本轮跳过");
         }
         catch (TimeoutException)
         {
-            _log.LogWarning("连接设备超时（{Ms}ms 内蓝牙栈无响应），放弃本次尝试: {Id}", WinRtTimeoutMs, deviceId);
+            _log.LogWarning("连接设备超时（{Ms}ms 内蓝牙栈无响应），放弃本次尝试", WinRtTimeoutMs);
         }
         catch (Exception ex)
         {
-            _log.LogError(ex, "连接设备失败: {Id}", deviceId);
+            _log.LogError("连接设备失败: {Error}", ex.GetType().Name);
         }
         finally
         {
@@ -1001,8 +1047,8 @@ public sealed partial class BleManager : IAsyncDisposable
             packet[1] = (byte)payload.Length;
             Array.Copy(payload, 0, packet, 2, payload.Length);
 
-            _log.LogDebug("TX cmd=0x{Cmd:X2} [{Hex}]", (byte)command,
-                IsSecretBearing(command) ? RedactFrame(packet) : Convert.ToHexString(packet));
+            // 响应可能迟到或错位。任何日志等级都只记录操作码，不记录原始帧。
+            _log.LogDebug("TX cmd=0x{Cmd:X2}", (byte)command);
 
             // WriteWithResponse 要等对端 ATT ACK。设备执行完命令立刻重启的场景（SLOT_CLEAR
             // 自清槽、FACTORY_RESET）里这个 ACK 永远不会回来，链路断开时 WinRT 直接抛
@@ -1061,43 +1107,6 @@ public sealed partial class BleManager : IAsyncDisposable
         }
     }
 
-    // ============ 日志脱敏 ============
-    //
-    // 日志文件 owner 可读（%ProgramData%\immurok\logs），而且会被用户原样贴进工单 / issue。
-    // 收发帧里会出现秘密原文：KEY_WRITE 的载荷是 API key / TOTP 种子，KEY_READ 的回包是 API key，
-    // KEY_OTP_GET 的回包（或指纹门结果帧）是当前验证码。这些帧只记「首字节 + 长度」，其余照常整帧转储。
-
-    /// <summary>载荷或回包可能带秘密 / 密钥材料的命令：收发都不整帧转储。</summary>
-    private static bool IsSecretBearing(ImmurokCommand c) => c is
-        ImmurokCommand.KeyRead or ImmurokCommand.KeyWrite or ImmurokCommand.KeyOtpGet
-        or ImmurokCommand.KeyResult or ImmurokCommand.KeySign or ImmurokCommand.KeyGetPub
-        or ImmurokCommand.KeyGenerate
-        or ImmurokCommand.PairInit or ImmurokCommand.PairConfirm or ImmurokCommand.Challenge;
-
-    /// <summary>只留首字节（命令码 / 状态码）与总长度。</summary>
-    private static string RedactFrame(byte[] frame)
-        => frame.Length == 0 ? "len=0" : $"{frame[0]:X2}.. len={frame.Length}";
-
-    /// <summary>
-    /// 收到的帧怎么进日志。只有两类整帧转储：不超过 2 字节的状态帧（装不下秘密），
-    /// 以及「在途命令不带秘密、且没有指纹门挂着」时的回包。指纹门挂着时结果帧可能是验证码；
-    /// 没有在途命令时来的长帧可能是迟到的 KEY_READ 回包——都只记首字节与长度。
-    /// </summary>
-    private string RxForLog(byte[] data)
-    {
-        if (data.Length <= 2) return Convert.ToHexString(data);
-        // 已知的异步事件帧：指纹匹配通知（page id + MAC）、录入进度、连接参数更新，不含秘密。
-        if ((data[0] == NotifyOpcode.SignedFpMatch && data.Length == 11)
-            || (data[0] == NotifyOpcode.EnrollProgress && data.Length == 4)
-            || (data[0] == NotifyOpcode.PairStatus && data.Length == 6))
-            return Convert.ToHexString(data);
-
-        bool plain;
-        lock (_pendingLock)
-            plain = _pendingResponse is not null && !IsSecretBearing(_pendingCommandCode);
-        return plain && _pendingFpGate is null ? Convert.ToHexString(data) : RedactFrame(data);
-    }
-
     // ============ 通知分发 ============
 
     private void OnRspValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
@@ -1105,7 +1114,7 @@ public sealed partial class BleManager : IAsyncDisposable
         byte[] data = args.CharacteristicValue.ToArray();
         if (data.Length == 0) return;
 
-        _log.LogDebug("RX [{Hex}]", RxForLog(data));
+        _log.LogDebug("BLE RX");
         _rspTimeouts = 0; // 通知通道是活的
         Volatile.Write(ref _lastRxTick, Environment.TickCount64);
 
@@ -1114,8 +1123,7 @@ public sealed partial class BleManager : IAsyncDisposable
         {
             if (FpDiagEvent.TryParse(data, out FpDiagEvent diag))
             {
-                _log.LogInformation("指纹诊断：outcome={Outcome} ack=0x{Ack:X2} slot={Slot} score={Score} ms={Ms}",
-                    (byte)diag.Outcome, diag.Ack, diag.Slot, diag.Score, diag.ElapsedMs);
+                _log.LogDebug("收到指纹诊断事件");
                 FpDiagTouch?.Invoke(diag);
                 return;
             }
@@ -1150,7 +1158,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 //    因此消费方必须做抑制（见 Worker.OnLockRequested）。
                 // 不限定长度：早先要求 len==1，一旦固件带了 payload 就匹配不上，
                 // 会一路掉到「在途命令响应」被静默吞掉，表现为长按毫无反应。
-                _log.LogInformation("收到长按锁屏请求 0x23 [{Hex}]", Convert.ToHexString(data));
+                _log.LogInformation("收到长按锁屏请求 0x23");
                 LockRequested?.Invoke();
                 return;
 
@@ -1256,7 +1264,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 // 没有在途命令却收到帧 —— 这是一条我们尚未识别的设备事件。
                 // 抬到 Information：不出声的话，固件发了什么永远查不出来。
                 // 只记首字节与长度：迟到的 KEY_READ / OTP 回包也会落到这里，整帧转储会把秘密写进日志。
-                _log.LogInformation("收到未识别的设备通知（无在途命令）: [{Hex}]", RedactFrame(data));
+                _log.LogInformation("收到未识别的设备通知（无在途命令）");
                 return;
             }
             tcs.TrySetResult(data);
@@ -1268,7 +1276,7 @@ public sealed partial class BleManager : IAsyncDisposable
         var (pageId, valid) = _security.VerifyFingerprintMatch(data);
         if (valid)
         {
-            _log.LogInformation("签名指纹匹配通过 pageId={PageId}", pageId);
+            _log.LogDebug("签名指纹匹配通过");
             _ = SendCommandAsync(ImmurokCommand.FpMatchAck, timeoutMs: 3000);
             SignedFingerprintMatched?.Invoke(pageId);
         }
@@ -1375,7 +1383,7 @@ public sealed partial class BleManager : IAsyncDisposable
                 }
 
                 // 其它回包：固件不认这条命令，或回包错位。不下结论，也不再重试。
-                _log.LogDebug("共享密钥校验无结论，回包 [{Hex}]", Convert.ToHexString(r));
+                _log.LogDebug("共享密钥校验无结论");
                 return;
             }
             _log.LogDebug("共享密钥校验无结论：设备未应答");
@@ -1712,7 +1720,7 @@ public sealed partial class BleManager : IAsyncDisposable
         }
 
         if (initResp.Length < 2 || initResp[0] != (byte)ImmurokCommand.PairInit)
-            return PairFail($"INIT_UNEXPECTED_{Convert.ToHexString(initResp)}");
+            return PairFail("INIT_UNEXPECTED");
 
         byte[] devicePubKey;
 
@@ -1738,7 +1746,7 @@ public sealed partial class BleManager : IAsyncDisposable
             {
                 // 超时(0x34 00)/取消(0x34 02)/外层 60s 兜底 均归为按键步骤未完成。
                 _pendingPairPubKey = null;
-                _log.LogWarning("配对等待结束: {Msg}", ex.Message);
+                _log.LogWarning("配对等待结束: {Error}", ex.GetType().Name);
                 return PairFailureReason.WaitButtonTimeout;
             }
         }
@@ -1748,7 +1756,7 @@ public sealed partial class BleManager : IAsyncDisposable
         }
         else
         {
-            return PairFail($"INIT_SHORT_{Convert.ToHexString(initResp)}");
+            return PairFail("INIT_SHORT");
         }
 
         byte[] appPubKey = _security.StartPairing();
@@ -1759,7 +1767,7 @@ public sealed partial class BleManager : IAsyncDisposable
         {
             return PairFail(confirmResp is null
                 ? "CONFIRM_NO_RESPONSE"
-                : $"CONFIRM_{Convert.ToHexString(confirmResp)}");
+                : "CONFIRM_INVALID");
         }
 
         bool ok = _security.CompletePairing(devicePubKey);
@@ -1853,7 +1861,7 @@ public sealed partial class BleManager : IAsyncDisposable
                         byte[] resp = r.Value.ToArray();
                         if (resp.Length > 0)
                         {
-                            _log.LogDebug("OTA RX [{Hex}]", Convert.ToHexString(resp));
+                            _log.LogDebug("OTA RX");
                             return resp;
                         }
                         // 空数据 = 固件异步操作仍在进行，继续轮询。
@@ -2238,7 +2246,7 @@ public sealed partial class BleManager : IAsyncDisposable
             if (g is null) return (null, GateFailureOr(SignFailure.Error));
             if (g[0] != (byte)ImmurokStatus.Ok)
             {
-                _log.LogWarning("KEY_SIGN 门结果异常: [{Hex}]", RedactFrame(g));
+                _log.LogWarning("KEY_SIGN 门结果异常");
                 return (null, SignFailure.Error);
             }
         }

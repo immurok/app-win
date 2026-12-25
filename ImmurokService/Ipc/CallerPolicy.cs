@@ -66,12 +66,12 @@ public sealed class CallerPolicy
             bool ok = Authenticode.IsValid(path)
                       && string.Equals(Thumbprint(path), _selfThumbprint, StringComparison.OrdinalIgnoreCase);
             _cache[path] = (mtime, ok);
-            if (!ok) _log.LogWarning("调用方签名校验未通过: {Path}", path);
+            if (!ok) _log.LogWarning("调用方签名校验未通过");
             return ok ? CallerKind.TrustedClient : CallerKind.Other;
         }
         catch (Exception ex)
         {
-            _log.LogWarning(ex, "调用方签名校验异常: {Path}", path);
+            _log.LogWarning(ex, "调用方签名校验异常");
             return CallerKind.Other;
         }
     }

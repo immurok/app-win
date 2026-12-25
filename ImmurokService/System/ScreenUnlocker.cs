@@ -78,7 +78,7 @@ public sealed class ScreenUnlocker
                 _log.LogError("写解锁凭据失败: {Err}", Marshal.GetLastWin32Error());
                 return false;
             }
-            _log.LogInformation("已向 CP 推送解锁凭据");
+            _log.LogDebug("已向 CP 推送解锁凭据");
             return true;
         }
         finally
@@ -110,17 +110,16 @@ public sealed class ScreenUnlocker
             return false;
         }
 
-        string image = id.ImagePath ?? "?";
         if (!id.Sid.Equals(LocalSystem))
         {
-            detail = $"pid={pid} image={image} session={id.SessionId} 服务端不是 SYSTEM";
+            detail = $"pid={pid} session={id.SessionId} 服务端不是 SYSTEM";
             return false;
         }
 
         string expected = Path.Combine(Environment.SystemDirectory, "LogonUI.exe");
         if (id.ImagePath is null || !string.Equals(id.ImagePath, expected, StringComparison.OrdinalIgnoreCase))
         {
-            detail = $"pid={pid} image={image} session={id.SessionId} 服务端不是 LogonUI";
+            detail = $"pid={pid} session={id.SessionId} 服务端不是 LogonUI";
             return false;
         }
 
@@ -129,7 +128,7 @@ public sealed class ScreenUnlocker
         if (GetNamedPipeServerSessionId(pipe, out uint pipeSession)) serverSession = pipeSession;
         if (console == 0xFFFFFFFF || serverSession != console)
         {
-            detail = $"pid={pid} image={image} session={serverSession} 与控制台会话 {console} 不符";
+            detail = $"pid={pid} session={serverSession} 与控制台会话 {console} 不符";
             return false;
         }
 
